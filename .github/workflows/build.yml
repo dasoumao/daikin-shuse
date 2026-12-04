@@ -10,15 +10,27 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: espressif/idf:v6.0.3
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Build ESP32 application image
         run: |
+          set -e
           git config --global --add safe.directory "$PWD" || true
-          source /opt/esp/idf/export.sh
-          idf.py build
+          . "${IDF_PATH:-/opt/esp/idf}/export.sh"
+          if ! idf.py build; then
+            err_log="$(ls -t build/log/idf_py_stderr_output_* 2>/dev/null | head -n1 || true)"
+            if [ -n "$err_log" ]; then
+              cat "$err_log" | tail -n 30 | while IFS= read -r line; do
+                echo "::error::${line}"
+              done
+            fi
+            exit 1
+          fi
 
       - name: Verify image header, size <= 1.5 MiB, and stock OTA compatibility
         run: |
