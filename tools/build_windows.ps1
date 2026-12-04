@@ -1,5 +1,8 @@
 ﻿# Windows 一键编译与校验脚本（生成可免拆刷入大金原厂 OTA 槽位的应用镜像）
 $ErrorActionPreference = "Stop"
+$env:PYTHONIOENCODING = "utf-8"
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
+$OutputEncoding = [System.Text.Encoding]::UTF8
 
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
@@ -54,11 +57,21 @@ if ($bytes.Length -gt $maxBytes) {
 }
 if ($bytes[0] -ne 0xE9) { throw "非法 ESP32 应用头（首字节不是 0xE9）" }
 $appMagic = [System.BitConverter]::ToUInt32($bytes, 0x20)
-if ($appMagic -ne 0xABCD5432) { throw ("非法 ESP-IDF App 描述魔数: 0x{0:X8}" -f $appMagic) }
+$appMagicHex = "0x{0:X8}" -f $appMagic
+if ($appMagicHex -ne "0xABCD5432") { throw "非法 ESP-IDF App 描述魔数: $appMagicHex" }
 
 $sha = (Get-FileHash $bin -Algorithm SHA256).Hash.ToLower()
-$py = if (Get-Command py -ErrorAction SilentlyContinue) { "py" } else { "python" }
-$pyArgs = if ($py -eq "py") { @("-3") } else { @() }
+$idfPy = if ($env:IDF_PYTHON_ENV_PATH) { Join-Path $env:IDF_PYTHON_ENV_PATH "Scripts\python.exe" } else { $null }
+if ($idfPy -and (Test-Path $idfPy)) {
+    $py = $idfPy
+    $pyArgs = @()
+} elseif (Get-Command py -ErrorAction SilentlyContinue) {
+    $py = "py"
+    $pyArgs = @("-3")
+} else {
+    $py = "python"
+    $pyArgs = @()
+}
 & $py @pyArgs (Join-Path $Root "tools\daikin_stock_ota.py") $bin --sha256 $sha --check-only
 if ($LASTEXITCODE -ne 0) { throw "daikin_stock_ota.py --check-only 校验失败" }
 

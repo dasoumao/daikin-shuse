@@ -5,6 +5,9 @@ param(
     [string]$HostIp = "192.168.4.1"
 )
 $ErrorActionPreference = "Stop"
+$env:PYTHONIOENCODING = "utf-8"
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
+$OutputEncoding = [System.Text.Encoding]::UTF8
 
 $Root = Split-Path -Parent $PSScriptRoot
 if (-not $BinPath) {
@@ -18,8 +21,17 @@ if (-not (Test-Path $BinPath)) {
 
 $OtaPy = Join-Path $Root "tools\daikin_stock_ota.py"
 $sha = (Get-FileHash $BinPath -Algorithm SHA256).Hash.ToLower()
-$py = if (Get-Command py -ErrorAction SilentlyContinue) { "py" } else { "python" }
-$pyArgs = if ($py -eq "py") { @("-3") } else { @() }
+$idfPy = if ($env:IDF_PYTHON_ENV_PATH) { Join-Path $env:IDF_PYTHON_ENV_PATH "Scripts\python.exe" } else { $null }
+if ($idfPy -and (Test-Path $idfPy)) {
+    $py = $idfPy
+    $pyArgs = @()
+} elseif (Get-Command py -ErrorAction SilentlyContinue) {
+    $py = "py"
+    $pyArgs = @("-3")
+} else {
+    $py = "python"
+    $pyArgs = @()
+}
 
 Write-Host "1) 离线预检固件: $BinPath" -ForegroundColor Cyan
 & $py @pyArgs $OtaPy $BinPath --sha256 $sha --check-only
@@ -37,7 +49,8 @@ if (-not $Version) {
     Write-Host "`n3) 正在向 $HostIp`:8555 探测可接受的原厂版本标签..." -ForegroundColor Cyan
     $probeOut = (& $py @pyArgs $OtaPy --host $HostIp --probe-versions SV.02.00.01.16 SV.02.00.01.40 2>&1 | Out-String)
     Write-Host $probeOut
-    if ($probeOut -match '首个接受标签：(SV\.\d{2}\.\d{2}\.\d{2}\.\d{2})') {
+    if ($probeOut -match '(SV\.\d{2}\.\d{2}\.\d{2}\.\d{2})\s+\.\.\.[ \t]*\r?\n[ \t]*accepted\b' -or
+        $probeOut -match '首个接受标签：(SV\.\d{2}\.\d{2}\.\d{2}\.\d{2})') {
         $Version = $Matches[1]
         Write-Host "自动识别到首个接受版本标签: $Version" -ForegroundColor Green
     } else {
