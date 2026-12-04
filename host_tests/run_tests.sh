@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+echo "[1/2] 编译并运行 C11 核心逻辑与 MiBeacon/Spec 单元测试..."
+/usr/bin/clang -std=c11 -Wall -Wextra -Werror \
+  -I"$ROOT/components/miot_ble/include" \
+  -I"$ROOT/main" \
+  "$ROOT/components/miot_ble/src/"*.c \
+  "$ROOT/main/airm_logic.c" \
+  "$ROOT/host_tests/test_airm_all.c" \
+  -lm -o "$TMP_DIR/test_airm_all"
+
+"$TMP_DIR/test_airm_all"
+
+echo "[2/2] 验证 daikin_stock_ota.py --check-only 镜像安检逻辑..."
+python3 - << 'PY' "$ROOT/tools/daikin_stock_ota.py" "$TMP_DIR"
+import hashlib, pathlib, subprocess, sys
+
+ota_py = sys.argv[1]
+tmp = pathlib.Path(sys.argv[2])
+
+valid = bytearray(b"\x00" * 65536)
+valid[0] = 0xE9
+valid[12:14] = b"\x00\x00"
+vp = tmp / "valid_app.bin"
+vp.write_bytes(valid)
+vsha = hashlib.sha256(valid).hexdigest()
+
+r1 = subprocess.run([sys.executable, ota_py, str(vp), "--sha256", vsha, "--check-only"],
+                    capture_output=True, text=True)
+assert r1.returncode == 0, f"valid image failed: {r1.stderr}"
+
+oversize = bytearray(b"\x00" * (0x180000 + 16))
+oversize[0] = 0xE9
+op = tmp / "too_big.bin"
+op.write_bytes(oversize)
+osha = hashlib.sha256(oversize).hexdigest()
+r2 = subprocess.run([sys.executable, ota_py, str(op), "--sha256", osha, "--check-only"],
+                    capture_output=True, text=True)
+assert r2.returncode != 0, "oversize image should be rejected"
+
+r3 = subprocess.run([sys.executable, ota_py, str(vp), "--sha256", "0" * 64, "--check-only"],
+                    capture_output=True, text=True)
+assert r3.returncode != 0, "bad sha256 should be rejected"
+print("PASS: daikin_stock_ota.py --check-only checks passed.")
+PY
+
+echo "ALL HOST TESTS PASSED."

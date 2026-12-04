@@ -1,0 +1,10 @@
+build/
+dist/
+sdkconfig
+sdkconfig.old
+managed_components/
+*.bin
+!firmware/*.bin
+.DS_Store
+__pycache__/
+*.pyc

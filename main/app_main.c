@@ -1,0 +1,575 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+
+#include "airm_logic.h"
+#include "daikin_config.h"
+#include "daikin_sensors.h"
+#include "esp_efuse.h"
+#include "esp_log.h"
+#include "esp_mac.h"
+#include "esp_random.h"
+#include "esp_system.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "gatt_miot.h"
+#include "host/ble_hs.h"
+#include "host/util/util.h"
+#include "maint_portal.h"
+#include "miot_ble/miot_auth.h"
+#include "miot_ble/miot_beacon.h"
+#include "miot_ble/miot_device.h"
+#include "nimble/nimble_port.h"
+#include "nimble/nimble_port_freertos.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+#include "services/gap/ble_svc_gap.h"
+#include "services/gatt/ble_svc_gatt.h"
+
+void miot_port_esp32_crypto_init(void);
+
+static const char *TAG = "DAIKIN_AIRM";
+#define WAKE_WINDOW_MS      120000u
+#define FCNT_RESERVE_STEP   256u
+
+static daikin_user_cfg_t s_cfg;
+static uint8_t s_base_mac[6];
+static uint8_t s_bt_mac[6];
+static uint8_t s_mac_air[6];
+
+static miot_auth_t   s_auth;
+static miot_device_t s_dev;
+static miot_port_t   s_port;
+
+static airm_sched_t  s_sched;
+static airm_btn_t    s_btn;
+
+static uint32_t s_fcnt;
+static uint32_t s_fcnt_reserved_end;
+static uint8_t  s_frame[32];
+static uint8_t  s_flen;
+static uint32_t s_wake_until;
+static int      s_logged_in;
+static int      s_was_bound;
+static volatile bool s_portal_req;
+
+static float    p_temp = 25.0f;
+static float    p_hum  = 50.0f;
+static uint16_t p_aqi  = 25;
+static float    p_tvoc = 0.05f;
+static uint16_t p_co2  = 550;
+static float    p_hcho = 0.00f;
+
+static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000LL); }
+static bool win_active(void) { return s_wake_until && (int32_t)(s_wake_until - now_ms()) > 0; }
+static uint32_t port_time_now(void *u) { (void)u; return now_ms(); }
+
+static void save_cfg_nvs(const daikin_user_cfg_t *cfg)
+{
+    nvs_handle_t h;
+    if (nvs_open(AIRM_NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;
+    if (nvs_set_blob(h, AIRM_NVS_KEY_CFG, cfg, sizeof(*cfg)) == ESP_OK) {
+        nvs_commit(h);
+    }
+    nvs_close(h);
+}
+
+static void init_nvs_and_cfg(void)
+{
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_LOGW(TAG, "NVS init err=0x%x -> erasing NVS", (unsigned)err);
+        nvs_flash_erase();
+        nvs_flash_init();
+    }
+    bool valid = false;
+    nvs_handle_t h;
+    if (nvs_open(AIRM_NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        size_t len = sizeof(s_cfg);
+        if (nvs_get_blob(h, AIRM_NVS_KEY_CFG, &s_cfg, &len) == ESP_OK &&
+            len == sizeof(s_cfg) && s_cfg.magic == AIRM_MIGRATION_MAGIC) {
+            valid = true;
+        }
+        nvs_close(h);
+    }
+    if (!valid) {
+        ESP_LOGW(TAG, "未检测到本固件迁移标记 -> 自动格式化旧 NVS 分区以确保米家干净识别！");
+        nvs_flash_erase();
+        nvs_flash_init();
+        daikin_cfg_set_defaults(&s_cfg);
+        save_cfg_nvs(&s_cfg);
+    }
+}
+
+static void fcnt_init(void)
+{
+    uint32_t base = 1;
+    nvs_handle_t h;
+    if (nvs_open(AIRM_NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+        if (nvs_get_u32(h, AIRM_NVS_KEY_FCNT, &base) != ESP_OK || base == 0u) base = 1u;
+        s_fcnt = base;
+        s_fcnt_reserved_end = base + FCNT_RESERVE_STEP;
+        nvs_set_u32(h, AIRM_NVS_KEY_FCNT, s_fcnt_reserved_end);
+        nvs_commit(h);
+        nvs_close(h);
+    } else {
+        s_fcnt = 1;
+        s_fcnt_reserved_end = 1 + FCNT_RESERVE_STEP;
+    }
+}
+
+static void fcnt_advance(void)
+{
+    s_fcnt++;
+    if (s_fcnt >= s_fcnt_reserved_end) {
+        s_fcnt_reserved_end = s_fcnt + FCNT_RESERVE_STEP;
+        nvs_handle_t h;
+        if (nvs_open(AIRM_NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+            nvs_set_u32(h, AIRM_NVS_KEY_FCNT, s_fcnt_reserved_end);
+            nvs_commit(h);
+            nvs_close(h);
+        }
+    }
+}
+
+static void id_save(void *user, const miot_auth_identity_t *id)
+{
+    (void)user;
+    nvs_handle_t h;
+    if (nvs_open(AIRM_NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;
+    if (nvs_set_blob(h, AIRM_NVS_KEY_ID, id, sizeof(*id)) == ESP_OK) {
+        nvs_commit(h);
+    }
+    nvs_close(h);
+    ESP_LOGI(TAG, "绑定身份已保存 did=%02X%02X%02X%02X",
+             id->did[0], id->did[1], id->did[2], id->did[3]);
+}
+
+static bool id_load(void *user, miot_auth_identity_t *id)
+{
+    (void)user;
+    nvs_handle_t h;
+    if (nvs_open(AIRM_NVS_NS, NVS_READONLY, &h) != ESP_OK) return false;
+    size_t len = sizeof(*id);
+    esp_err_t err = nvs_get_blob(h, AIRM_NVS_KEY_ID, id, &len);
+    nvs_close(h);
+    return err == ESP_OK && len == sizeof(*id);
+}
+
+static void port_log(void *user, int level, const char *tag, const char *fmt, ...)
+{
+    (void)user;
+    va_list ap;
+    va_start(ap, fmt);
+    char buf[192];
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (level == MIOT_LOG_ERROR)     ESP_LOGE(tag, "%s", buf);
+    else if (level == MIOT_LOG_WARN) ESP_LOGW(tag, "%s", buf);
+    else                             ESP_LOGI(tag, "%s", buf);
+}
+
+static int port_random(void *user, uint8_t *out, size_t len)
+{
+    (void)user;
+    esp_fill_random(out, len);
+    return 0;
+}
+
+static miot_prop_t s_props[] = {
+    { 3, 1001, MIOT_TYPE_FLOAT, MIOT_PROP_R, 4, &p_temp, 0, 0, NULL, "temperature" },
+    { 3, 1008, MIOT_TYPE_FLOAT, MIOT_PROP_R, 4, &p_hum,  0, 0, NULL, "humidity" },
+    { 3, 1028, MIOT_TYPE_U16,   MIOT_PROP_R, 4, &p_aqi,  0, 600, NULL, "aqi" },
+    { 3, 1031, MIOT_TYPE_FLOAT, MIOT_PROP_R, 4, &p_tvoc, 0, 0, NULL, "tvoc" },
+    { 3, 1029, MIOT_TYPE_U16,   MIOT_PROP_R, 4, &p_co2,  0, 8000, NULL, "co2" },
+    { 3, 1030, MIOT_TYPE_FLOAT, MIOT_PROP_R, 4, &p_hcho, 0, 0, NULL, "hcho" },
+};
+
+static void sync_prop_vars(const daikin_readings_t *r)
+{
+    p_temp = r->temp_c;
+    p_hum  = r->hum_pct;
+    p_aqi  = r->aqi > 600u ? 600u : r->aqi;
+    p_tvoc = airm_clamp_gas(r->tvoc_mg_m3);
+    p_co2  = r->co2_ppm > 8000u ? 8000u : r->co2_ppm;
+    p_hcho = airm_clamp_gas(r->hcho_mg_m3);
+}
+
+static void push_all_props(void)
+{
+    if (!s_auth.logged_in || !gatt_miot_is_connected()) return;
+    static miot_spec_value_t v[6];
+    memset(v, 0, sizeof(v));
+    v[0].siid = 3; v[0].piid = 1001; v[0].type = MIOT_TYPE_FLOAT; v[0].val.f = p_temp;
+    v[1].siid = 3; v[1].piid = 1008; v[1].type = MIOT_TYPE_FLOAT; v[1].val.f = p_hum;
+    v[2].siid = 3; v[2].piid = 1028; v[2].type = MIOT_TYPE_U16;   v[2].val.u16 = p_aqi;
+    v[3].siid = 3; v[3].piid = 1031; v[3].type = MIOT_TYPE_FLOAT; v[3].val.f = p_tvoc;
+    v[4].siid = 3; v[4].piid = 1029; v[4].type = MIOT_TYPE_U16;   v[4].val.u16 = p_co2;
+    v[5].siid = 3; v[5].piid = 1030; v[5].type = MIOT_TYPE_FLOAT; v[5].val.f = p_hcho;
+    miot_device_send_props_changed(&s_dev, v, 6);
+}
+
+static size_t encode_slot(uint8_t *objs, uint8_t slot)
+{
+    switch (slot) {
+    case AIRM_SLOT_TEMP: return miot_beacon_obj_f32(objs, AIRM_MB_OBJ_TEMP, p_temp);
+    case AIRM_SLOT_HUM:  return miot_beacon_obj_f32(objs, AIRM_MB_OBJ_HUM,  p_hum);
+    case AIRM_SLOT_AQI:  return miot_beacon_obj_u16(objs, AIRM_MB_OBJ_AQI,  p_aqi);
+    case AIRM_SLOT_TVOC: return miot_beacon_obj_f32(objs, AIRM_MB_OBJ_TVOC, p_tvoc);
+    case AIRM_SLOT_CO2:  return miot_beacon_obj_u16(objs, AIRM_MB_OBJ_CO2,  p_co2);
+    default:             return miot_beacon_obj_f32(objs, AIRM_MB_OBJ_HCHO, p_hcho);
+    }
+}
+
+static int build_frame(uint8_t slot)
+{
+    miot_beacon_cfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.pid = AIRM_PID;
+    memcpy(cfg.mac_air, s_mac_air, 6);
+
+    if (!s_auth.bound) {
+        int fl = miot_beacon_frame_hello(&cfg, s_fcnt, 2, s_frame, sizeof(s_frame));
+        if (fl < 0) return fl;
+        s_frame[1] = 0x2A;
+        s_flen = (uint8_t)fl;
+        return fl;
+    }
+
+    memcpy(cfg.beacon_key, s_auth.id.bind_key, 16);
+    uint8_t objs[16];
+    size_t n = encode_slot(objs, slot);
+    int fl = miot_beacon_frame_v5_nomac(&cfg, s_fcnt, objs, n, s_frame, sizeof(s_frame));
+    if (fl < 0) return fl;
+    if (win_active()) s_frame[1] = 0x5B;
+    s_flen = (uint8_t)fl;
+    return fl;
+}
+
+static int gap_event_cb(struct ble_gap_event *event, void *arg);
+
+static void adv_start(void)
+{
+    if (ble_gap_adv_active() || maint_portal_is_active()) return;
+    static const ble_uuid16_t uuid_fe95 = BLE_UUID16_INIT(0xFE95);
+
+    uint8_t sd[32];
+    int n = 0;
+    sd[n++] = 0x95; sd[n++] = 0xFE;
+    memcpy(sd + n, s_frame, s_flen);
+    n += s_flen;
+
+    struct ble_hs_adv_fields f;
+    memset(&f, 0, sizeof(f));
+    f.uuids16 = &uuid_fe95;
+    f.num_uuids16 = 1;
+    f.uuids16_is_complete = 1;
+    f.svc_data_uuid16 = sd;
+    f.svc_data_uuid16_len = (uint8_t)n;
+    if (ble_gap_adv_set_fields(&f) != 0) return;
+
+    static uint8_t mfr[16];
+    int m = 0;
+    mfr[m++] = 0x8F; mfr[m++] = 0x03;
+    mfr[m++] = 0x30;
+    mfr[m++] = (uint8_t)(s_auth.bound ? 0x00 : 0x20);
+    mfr[m++] = (uint8_t)(AIRM_PID & 0xFF);
+    mfr[m++] = (uint8_t)(AIRM_PID >> 8);
+    mfr[m++] = (uint8_t)s_fcnt;
+    for (int i = 0; i < 6; i++) mfr[m++] = s_mac_air[i];
+    mfr[m++] = 0x08;
+    struct ble_hs_adv_fields rsp;
+    memset(&rsp, 0, sizeof(rsp));
+    rsp.name = (const uint8_t *)AIRM_BLE_NAME;
+    rsp.name_len = sizeof(AIRM_BLE_NAME) - 1;
+    rsp.name_is_complete = 1;
+    rsp.mfg_data = mfr;
+    rsp.mfg_data_len = (uint8_t)m;
+    ble_gap_adv_rsp_set_fields(&rsp);
+
+    struct ble_gap_adv_params p;
+    memset(&p, 0, sizeof(p));
+    p.conn_mode = BLE_GAP_CONN_MODE_UND;
+    p.disc_mode = BLE_GAP_DISC_MODE_GEN;
+    if (win_active()) {
+        p.itvl_min = 48; p.itvl_max = 80;
+    } else {
+        p.itvl_min = s_auth.bound ? 800 : 160;
+        p.itvl_max = s_auth.bound ? 800 : 320;
+    }
+    ble_gap_adv_start(BLE_OWN_ADDR_PUBLIC, NULL, BLE_HS_FOREVER, &p, gap_event_cb, NULL);
+}
+
+static void adv_refresh(void)
+{
+    if (gatt_miot_is_connected() || maint_portal_is_active()) return;
+    if (ble_gap_adv_active()) ble_gap_adv_stop();
+    adv_start();
+}
+
+static int gap_event_cb(struct ble_gap_event *event, void *arg)
+{
+    (void)arg;
+    switch (event->type) {
+    case BLE_GAP_EVENT_CONNECT:
+        if (event->connect.status == 0) {
+            gatt_miot_on_connect(event->connect.conn_handle, BLE_ATT_MTU_DFLT);
+            ble_gap_adv_stop();
+        } else {
+            adv_start();
+        }
+        return 0;
+    case BLE_GAP_EVENT_DISCONNECT:
+        gatt_miot_on_disconnect();
+        miot_auth_on_disconnect(&s_auth);
+        miot_device_session_reset(&s_dev);
+        s_logged_in = 0;
+        if (s_auth.bound != s_was_bound) {
+            s_was_bound = s_auth.bound;
+            build_frame(AIRM_SLOT_TEMP);
+        }
+        adv_start();
+        return 0;
+    case BLE_GAP_EVENT_MTU:
+        gatt_miot_on_mtu(event->mtu.value);
+        return 0;
+    case BLE_GAP_EVENT_ADV_COMPLETE:
+        adv_start();
+        return 0;
+    default:
+        return 0;
+    }
+}
+
+static void on_sync(void)
+{
+    uint8_t addr[6];
+    if (ble_hs_util_ensure_addr(0) == 0 &&
+        ble_hs_id_copy_addr(BLE_ADDR_PUBLIC, addr, NULL) == 0) {
+        esp_read_mac(s_bt_mac, ESP_MAC_BT);
+        for (int i = 0; i < 6; i++) s_mac_air[i] = s_bt_mac[5 - i];
+    }
+    ESP_LOGI(TAG, "树色 BLE 就绪 MAC=%02X:%02X:%02X:%02X:%02X:%02X %s",
+             s_bt_mac[0], s_bt_mac[1], s_bt_mac[2], s_bt_mac[3], s_bt_mac[4], s_bt_mac[5],
+             s_auth.bound ? "已绑定" : "未绑定(可添加)");
+    build_frame(AIRM_SLOT_TEMP);
+    adv_start();
+    s_was_bound = s_auth.bound;
+}
+
+static void host_task(void *param)
+{
+    (void)param;
+    nimble_port_run();
+    nimble_port_freertos_deinit();
+}
+
+static void erase_ident_only(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(AIRM_NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_erase_key(h, AIRM_NVS_KEY_ID);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+static void cli_task(void *arg)
+{
+    (void)arg;
+    char line[64];
+    for (;;) {
+        if (fgets(line, sizeof(line), stdin) == NULL) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+        for (char *p = line; *p; p++) {
+            if (*p == '\r' || *p == '\n') { *p = '\0'; break; }
+        }
+        if (!strcmp(line, "info")) {
+            daikin_readings_t r;
+            daikin_sensors_get_readings(&r);
+            ESP_LOGI(TAG, "MAC=%02X:%02X:%02X:%02X:%02X:%02X bound=%d T=%.1f H=%.1f PM25=%u AQI=%u CO2=%u TVOC=%.3f HCHO=%.3f",
+                     s_bt_mac[0], s_bt_mac[1], s_bt_mac[2], s_bt_mac[3], s_bt_mac[4], s_bt_mac[5],
+                     s_auth.bound, r.temp_c, r.hum_pct, r.pm25_ug_m3, r.aqi, r.co2_ppm,
+                     r.tvoc_mg_m3, r.hcho_mg_m3);
+        } else if (!strcmp(line, "cal") || !strcmp(line, "cal 420")) {
+            daikin_sensors_calibrate_co2(420);
+        } else if (!strcmp(line, "cal 400")) {
+            daikin_sensors_calibrate_co2(400);
+        } else if (!strcmp(line, "reset_tvoc")) {
+            daikin_sensors_reset_tvoc_baseline();
+        } else if (!strcmp(line, "portal")) {
+            s_portal_req = true;
+        } else if (!strcmp(line, "mac_next")) {
+            s_cfg.mac_idx++;
+            save_cfg_nvs(&s_cfg);
+            erase_ident_only();
+            esp_restart();
+        } else if (!strcmp(line, "unbind")) {
+            erase_ident_only();
+            esp_restart();
+        } else if (!strcmp(line, "factory")) {
+            nvs_flash_erase();
+            esp_restart();
+        } else if (!strcmp(line, "reboot")) {
+            esp_restart();
+        } else if (!strcmp(line, "help")) {
+            ESP_LOGI(TAG, "CLI: info | cal [400|420] | reset_tvoc | portal | mac_next | unbind | factory | reboot");
+        }
+    }
+}
+
+static void init_ble_stack(void)
+{
+    memset(&s_port, 0, sizeof(s_port));
+    s_port.send_notify = gatt_miot_notify_spec;
+    s_port.time_now    = port_time_now;
+    s_port.random      = port_random;
+    s_port.log         = port_log;
+
+    miot_device_init(&s_dev, &s_port);
+    miot_device_attach(&s_dev, s_props, sizeof(s_props) / sizeof(s_props[0]),
+                       NULL, NULL, NULL);
+
+    miot_auth_port_t ap;
+    memset(&ap, 0, sizeof(ap));
+    ap.notify_0010 = gatt_miot_notify_auth_0010;
+    ap.notify_0019 = gatt_miot_notify_auth_0019;
+    ap.save        = id_save;
+    ap.load        = id_load;
+    ap.random      = port_random;
+    miot_auth_init(&s_auth, &ap);
+    miot_auth_prepare(&s_auth);
+
+    if (nimble_port_init() != ESP_OK) {
+        ESP_LOGE(TAG, "nimble_port_init failed");
+        return;
+    }
+    esp_log_level_set("NimBLE", ESP_LOG_WARN);
+    ble_hs_cfg.sync_cb = on_sync;
+    ble_svc_gap_init();
+    ble_svc_gatt_init();
+    ble_svc_gap_device_name_set(AIRM_BLE_NAME);
+    gatt_miot_register_svcs();
+    gatt_miot_bind(&s_auth, &s_dev);
+    ble_att_set_preferred_mtu(247);
+    nimble_port_freertos_init(host_task);
+}
+
+static void handle_btn_event(airm_btn_event_t ev, uint32_t t)
+{
+    if (ev == AIRM_BTN_CLICK_1) {
+        if (maint_portal_is_active()) { esp_restart(); }
+        s_wake_until = t + WAKE_WINDOW_MS;
+        ESP_LOGI(TAG, "短按唤醒 120s 连接窗口");
+        if (build_frame(AIRM_SLOT_TEMP) >= 0) adv_refresh();
+    } else if (ev == AIRM_BTN_CLICK_3) {
+        ESP_LOGW(TAG, "三击触发 CO2 手动校准 (%u ppm)", s_cfg.co2_cal_ppm);
+        int rc = daikin_sensors_calibrate_co2(s_cfg.co2_cal_ppm);
+        daikin_sensors_flash_cal_result(rc == 0);
+    } else if (ev == AIRM_BTN_CLICK_4) {
+        ESP_LOGW(TAG, "四击触发 Wi-Fi 维护门户");
+        s_portal_req = true;
+    } else if (ev == AIRM_BTN_HOLD_5S) {
+        ESP_LOGW(TAG, "长按 5 秒 -> 仅解绑米家并重启");
+        erase_ident_only();
+        esp_restart();
+    } else if (ev == AIRM_BTN_HOLD_10S) {
+        ESP_LOGW(TAG, "长按 10 秒 -> 全片清空 NVS 恢复出厂");
+        nvs_flash_erase();
+        esp_restart();
+    }
+}
+
+void app_main(void)
+{
+    init_nvs_and_cfg();
+    fcnt_init();
+
+    uint8_t efuse_mac[6];
+    esp_efuse_mac_get_default(efuse_mac);
+    airm_derive_base_mac(efuse_mac, s_cfg.mac_idx, s_base_mac);
+    esp_base_mac_addr_set(s_base_mac);
+    esp_read_mac(s_bt_mac, ESP_MAC_BT);
+    for (int i = 0; i < 6; i++) s_mac_air[i] = s_bt_mac[5 - i];
+
+    daikin_sensors_init(&s_cfg);
+    miot_port_esp32_crypto_init();
+    init_ble_stack();
+
+    uint32_t t_boot = now_ms();
+    airm_sched_init(&s_sched, t_boot);
+    airm_btn_init(&s_btn);
+    xTaskCreate(cli_task, "cli", 3072, NULL, 3, NULL);
+
+    uint32_t last_sens = t_boot, last_gatt = t_boot;
+    uint32_t next_login_push = 0;
+    int login_pushes_left = 0;
+    bool win_was = false;
+
+    for (;;) {
+        uint32_t t = now_ms();
+        airm_btn_event_t ev = airm_btn_tick(&s_btn, t, daikin_button_read_pressed());
+        if (ev != AIRM_BTN_NONE) handle_btn_event(ev, t);
+
+        daikin_readings_t r;
+        daikin_sensors_get_readings(&r);
+        daikin_sensors_update_leds(&r, s_cfg.led_enable != 0, maint_portal_is_active(),
+                                   win_active(), airm_btn_hold_stage(&s_btn, t));
+
+        if (s_portal_req && !maint_portal_is_active()) {
+            s_portal_req = false;
+            char did_hex[16] = "none";
+            if (s_auth.bound) {
+                snprintf(did_hex, sizeof(did_hex), "%02X%02X%02X%02X",
+                         s_auth.id.did[0], s_auth.id.did[1], s_auth.id.did[2], s_auth.id.did[3]);
+            }
+            maint_portal_start(&s_cfg, s_bt_mac, s_auth.bound, did_hex);
+        }
+
+        if (!maint_portal_is_active()) {
+            miot_auth_poll(&s_auth, t);
+            if (s_auth.logged_in && !s_logged_in) {
+                s_logged_in = 1;
+                miot_device_set_session_keys(&s_dev, miot_auth_session_keys(&s_auth));
+                sync_prop_vars(&r);
+                push_all_props();
+                login_pushes_left = 2;
+                next_login_push = t + 300u;
+            }
+            if (login_pushes_left > 0 && (int32_t)(t - next_login_push) >= 0) {
+                push_all_props();
+                login_pushes_left--;
+                next_login_push = t + 700u;
+            }
+            if (s_auth.bound != s_was_bound) {
+                s_was_bound = s_auth.bound;
+                if (build_frame(AIRM_SLOT_TEMP) >= 0) adv_refresh();
+            }
+            bool win_now = win_active();
+            if (win_was && !win_now && build_frame(AIRM_SLOT_TEMP) >= 0) adv_refresh();
+            win_was = win_now;
+
+            if ((uint32_t)(t - last_sens) >= 2000u) {
+                last_sens = t;
+                sync_prop_vars(&r);
+                airm_sched_update_values(&s_sched, t, p_temp, p_hum, p_aqi, p_tvoc, p_co2, p_hcho,
+                                         (r.flags & DAIKIN_F_TVOC) != 0);
+            }
+            if (gatt_miot_is_connected() && s_logged_in && (uint32_t)(t - last_gatt) >= 5000u) {
+                last_gatt = t;
+                push_all_props();
+            }
+            uint8_t slot = 0; bool is_ev = false;
+            if (airm_sched_next(&s_sched, t, gatt_miot_is_connected(), &slot, &is_ev)) {
+                (void)is_ev;
+                fcnt_advance();
+                if (build_frame(slot) >= 0) adv_refresh();
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
