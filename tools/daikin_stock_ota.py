@@ -30,9 +30,15 @@ def exchange(sock, message, expected):
     print(f'{message.decode()} -> {reply.decode()}', flush=True)
 
 
-def upload(sock, image, version):
-    exchange(sock, b'Kit2 Version Up', b'Okey')
-    exchange(sock, version.encode('ascii'), b'ToDo')
+def open_ota_socket(host, port=8555, bind_ip=None, timeout=10):
+    source_addr = (bind_ip, 0) if bind_ip else None
+    sock = socket.create_connection((host, port), timeout=timeout, source_address=source_addr)
+    sock.settimeout(20)
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    return sock
+
+
+def upload_stream(sock, image):
     acknowledged = 0
     last_percent = -10
     for offset in range(0, len(image), 1024):
@@ -66,6 +72,12 @@ def upload(sock, image, version):
     print('Transfer accepted. Verify the device version after reboot.', flush=True)
 
 
+def upload(sock, image, version):
+    exchange(sock, b'Kit2 Version Up', b'Okey')
+    exchange(sock, version.encode('ascii'), b'ToDo')
+    upload_stream(sock, image)
+
+
 def version_range(first, last):
     pattern = r'SV\.\d{2}\.\d{2}\.\d{2}\.\d{2}'
     if not all(re.fullmatch(pattern, value) for value in (first, last)):
@@ -78,12 +90,23 @@ def version_range(first, last):
 
 
 def probe(sock, version):
-    """Only send the two handshake headers. An explicit No + EOF is rejection."""
+    """Only send the two handshake headers. Explicit No (+ EOF/RST/timeout) is rejection."""
     exchange(sock, b'Kit2 Version Up', b'Okey')
     sock.sendall(version.encode('ascii'))
     reply = bytearray()
     while len(reply) < 4:
-        part = sock.recv(4 - len(reply))
+        if reply == b'No':
+            sock.settimeout(1.0)
+        try:
+            part = sock.recv(4 - len(reply))
+        except ConnectionResetError:
+            if reply == b'No':
+                return False, bytes(reply), 'RST'
+            raise
+        except (TimeoutError, socket.timeout):
+            if reply == b'No':
+                return False, bytes(reply), 'timeout'
+            raise
         if not part:
             if reply == b'No':
                 return False, bytes(reply), 'EOF'
@@ -96,23 +119,57 @@ def probe(sock, version):
     raise RuntimeError(f'Unexpected version reply: {bytes(reply)!r}')
 
 
-def probe_versions(host, versions):
-    print('大金原厂版本标签探测：只握手，不发送固件；不会切换 Wi-Fi。', flush=True)
-    print(f'范围：{versions[0]}～{versions[-1]}；间隔 2 秒；遇到 ToDo 或通信异常立即停止。', flush=True)
-    rejected, accepted, failure = None, None, None
+def net_error_hint(error, host, port):
+    msg = str(error).lower()
+    if '10060' in msg or 'timed out' in msg or 'timeout' in msg:
+        return (f'（连接 {host}:{port} 超时：请检查是否已连上 daikin! 热点、'
+                '暂时断开网线/家庭 Wi-Fi，并关闭 Clash/VPN 的 TUN 虚拟网卡模式）')
+    if '10061' in msg or 'refused' in msg:
+        return (f'（目标 {host}:{port} 拒绝连接：设备未处于原厂 OTA 状态或已被占用，'
+                '请按 RESET 孔 3次×3秒 重新进入后再试）')
+    return ''
+
+
+def probe_attempt(host, port, bind_ip, version, keep_on_accept):
+    last_err = None
+    for attempt in range(3):
+        if attempt:
+            delay = 0.5 if attempt == 1 else 1.5
+            print(f'  重试第 {attempt} 次（等待 {delay}s）...', flush=True)
+            time.sleep(delay)
+        sock = None
+        keep_open = False
+        try:
+            sock = open_ota_socket(host, port, bind_ip)
+            ok, reply, ending = probe(sock, version)
+            keep_open = ok and keep_on_accept
+            return ok, reply, ending, (sock if keep_open else None)
+        except (OSError, RuntimeError) as error:
+            last_err = error
+            print(f'  通信尝试失败：{error}{net_error_hint(error, host, port)}', flush=True)
+        finally:
+            if sock is not None and not keep_open:
+                sock.close()
+    raise last_err
+
+
+def probe_versions(host, versions, port=8555, bind_ip=None, image=None):
+    mode = '自动探测并在收到 ToDo 后立即同连接刷写' if image is not None else '只握手，不发送固件；不会切换 Wi-Fi'
+    print(f'大金原厂版本标签探测（{mode}）。', flush=True)
+    print(f'范围：{versions[0]}～{versions[-1]}；目标 {host}:{port}'
+          + (f' (源地址 {bind_ip})' if bind_ip else '') + '。', flush=True)
+    rejected, accepted, failure, accepted_sock = None, None, None, None
     try:
         for index, version in enumerate(versions):
             if index:
-                time.sleep(2)
+                time.sleep(0.5)
             print(f'测试 {version} ...', flush=True)
             try:
-                with socket.create_connection((host, 8555), timeout=10) as sock:
-                    sock.settimeout(20)
-                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                    ok, reply, ending = probe(sock, version)
+                ok, reply, ending, accepted_sock = probe_attempt(
+                    host, port, bind_ip, version, image is not None)
             except (OSError, RuntimeError) as error:
                 failure = error
-                print(f'  通信异常，已停止：{error}', flush=True)
+                print(f'  通信异常，已停止：{error}{net_error_hint(error, host, port)}', flush=True)
                 break
             print(f'  {"accepted" if ok else "rejected"}：{reply!r} / {ending}', flush=True)
             if ok:
@@ -123,15 +180,34 @@ def probe_versions(host, versions):
         print('观察结果：', flush=True)
         print(f'  最高明确拒绝标签：{rejected or "未观察到"}', flush=True)
         print(f'  首个接受标签：{accepted or "未观察到"}', flush=True)
-        if rejected and accepted:
-            print(f'有条件推测当前版本：{rejected}', flush=True)
-            print('  仅在“同前缀且只接受更高版本”的假设成立时有效，尚未直接读取确认。', flush=True)
-        else:
-            print('未形成相邻拒绝 / 接受边界，不能推测当前版本。', flush=True)
-        print('边界不能证明已安装版本或固件兼容性。', flush=True)
-        print('固件数据发送量：0 字节；不会据此自动执行刷写。', flush=True)
+        if image is None:
+            print('固件数据发送量：0 字节；不会据此自动执行刷写。', flush=True)
     if failure:
-        raise RuntimeError('Version probe stopped on a communication error') from failure
+        hint = net_error_hint(failure, host, port)
+        raise RuntimeError(f'Version probe stopped on a communication error: {failure}{hint}') from failure
+    if image is not None:
+        if accepted_sock is None:
+            raise RuntimeError('No version label was accepted by the device in the given range')
+        try:
+            print(f'已在 {accepted} 同一连接收到 ToDo，开始传输固件（切勿断电）...', flush=True)
+            upload_stream(accepted_sock, image)
+        finally:
+            accepted_sock.close()
+
+
+def validate_image(parser, image_path, expected_sha256, version=None):
+    image = image_path.read_bytes()
+    digest = hashlib.sha256(image).hexdigest()
+    if not re.fullmatch(r'[0-9a-fA-F]{64}', expected_sha256) or digest != expected_sha256.lower():
+        parser.error(f'SHA256 mismatch: actual {digest}')
+    if not 24 <= len(image) <= 0x180000 or image[0] != 0xe9 or image[12:14] != b'\0\0':
+        parser.error('Expected an ESP32 application image no larger than 1.5 MiB, not factory.bin')
+    if version and not re.fullmatch(r'SV\.\d{2}\.\d{2}\.\d{2}\.\d{2}', version):
+        parser.error('Version label must have the form SV.02.00.01.16')
+    if image[-3:] == b'End' and len(image) % 1024 == 3:
+        parser.error('Unsupported final three-byte End data block')
+    print(f'Image: {len(image)} bytes; SHA256 {digest}', flush=True)
+    return image
 
 
 def main():
@@ -139,42 +215,47 @@ def main():
     parser.add_argument('image', type=Path, nargs='?')
     parser.add_argument('--sha256', help='Expected SHA256 from the publisher; required with image')
     parser.add_argument('--host', default='192.168.4.1')
+    parser.add_argument('--port', type=int, default=8555)
+    parser.add_argument('--bind', help='Optional local source IPv4 address (e.g. 192.168.4.2)')
     parser.add_argument('--version', help='Explicit stock protocol label higher than the installed version')
     parser.add_argument('--probe-versions', nargs=2, metavar=('FIRST', 'LAST'),
                         help='Probe an inclusive same-prefix range, handshake only; never uploads firmware')
+    parser.add_argument('--auto-version', nargs=2, metavar=('FIRST', 'LAST'),
+                        help='Probe versions and upload immediately on the accepted ToDo socket')
     parser.add_argument('--check-only', action='store_true', help='Validate file without network access')
     args = parser.parse_args()
     if args.probe_versions:
-        if args.image or args.sha256 or args.version or args.check_only:
-            parser.error('--probe-versions cannot be combined with an image, --sha256, --version or --check-only')
+        if args.image or args.sha256 or args.version or args.check_only or args.auto_version:
+            parser.error('--probe-versions cannot be combined with image, --sha256, --version, --auto-version or --check-only')
         try:
             versions = version_range(*args.probe_versions)
         except ValueError as error:
             parser.error(str(error))
-        probe_versions(args.host, versions)
+        probe_versions(args.host, versions, port=args.port, bind_ip=args.bind)
+        return
+    if args.auto_version:
+        if not args.image or not args.sha256 or args.version or args.check_only:
+            parser.error('--auto-version requires image and --sha256, and cannot be combined with --version or --check-only')
+        try:
+            versions = version_range(*args.auto_version)
+        except ValueError as error:
+            parser.error(str(error))
+        image = validate_image(parser, args.image, args.sha256)
+        probe_versions(args.host, versions, port=args.port, bind_ip=args.bind, image=image)
         return
     if not args.image or not args.sha256:
         parser.error('Upload/check requires image and --sha256; use --probe-versions FIRST LAST for a handshake-only probe')
     if not args.check_only and not args.version:
-        parser.error('Upload requires an explicit --version higher than the installed stock label; probe mode never uploads')
-    image = args.image.read_bytes()
-    digest = hashlib.sha256(image).hexdigest()
-    if not re.fullmatch(r'[0-9a-fA-F]{64}', args.sha256) or digest != args.sha256.lower():
-        parser.error(f'SHA256 mismatch: actual {digest}')
-    if not 24 <= len(image) <= 0x180000 or image[0] != 0xe9 or image[12:14] != b'\0\0':
-        parser.error('Expected an ESP32 application image no larger than 1.5 MiB, not factory.bin')
-    if args.version and not re.fullmatch(r'SV\.\d{2}\.\d{2}\.\d{2}\.\d{2}', args.version):
-        parser.error('Version label must have the form SV.02.00.01.16')
-    if image[-3:] == b'End' and len(image) % 1024 == 3:
-        parser.error('Unsupported final three-byte End data block')
-    print(f'Image: {len(image)} bytes; SHA256 {digest}', flush=True)
+        parser.error('Upload requires --version or --auto-version FIRST LAST')
+    image = validate_image(parser, args.image, args.sha256, args.version)
     if args.check_only:
         return
-    print(f'Target: {args.host}:8555. Keep power connected throughout.', flush=True)
-    with socket.create_connection((args.host, 8555), timeout=10) as sock:
-        sock.settimeout(20)
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        upload(sock, image, args.version)
+    print(f'Target: {args.host}:{args.port}. Keep power connected throughout.', flush=True)
+    try:
+        with open_ota_socket(args.host, args.port, args.bind) as sock:
+            upload(sock, image, args.version)
+    except OSError as error:
+        raise RuntimeError(f'{error}{net_error_hint(error, args.host, args.port)}') from error
 
 
 if __name__ == '__main__':

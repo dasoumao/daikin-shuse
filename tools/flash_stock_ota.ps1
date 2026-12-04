@@ -45,22 +45,62 @@ Write-Host "   c. 在 Windows Wi-Fi 中连接热点 daikin!xxxxxxxx，密码 123
 Write-Host "   d. 建议暂时取消家里 Wi-Fi 的自动连接，确保网关为 $HostIp。"
 Read-Host "`n确认电脑已连上 daikin! 热点后，按 Enter 开始探测与刷机"
 
-if (-not $Version) {
-    Write-Host "`n3) 正在向 $HostIp`:8555 探测可接受的原厂版本标签..." -ForegroundColor Cyan
-    $probeOut = (& $py @pyArgs $OtaPy --host $HostIp --probe-versions SV.02.00.01.16 SV.02.00.01.40 2>&1 | Out-String)
-    Write-Host $probeOut
-    if ($probeOut -match '(SV\.\d{2}\.\d{2}\.\d{2}\.\d{2})\s+\.\.\.[ \t]*\r?\n[ \t]*accepted\b' -or
-        $probeOut -match '首个接受标签：(SV\.\d{2}\.\d{2}\.\d{2}\.\d{2})') {
-        $Version = $Matches[1]
-        Write-Host "自动识别到首个接受版本标签: $Version" -ForegroundColor Green
+Write-Host "`n3) 本机网络诊断与源地址绑定检查..." -ForegroundColor Cyan
+try {
+    $ssidLine = (netsh wlan show interfaces 2>$null | Select-String -Pattern '^\s*SSID\s*:\s*(.+)$' | Select-Object -First 1)
+    if ($ssidLine) {
+        $ssid = $ssidLine.Matches[0].Groups[1].Value.Trim()
+        Write-Host "   当前 Wi-Fi SSID: $ssid"
+        if ($ssid -notlike 'daikin!*') {
+            Write-Host "   [警告] 当前 Wi-Fi 似乎不是 daikin!xxxxxxxx 热点，请确认已切换！" -ForegroundColor Yellow
+        }
+    }
+} catch {}
+
+try {
+    $tuns = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+        $_.Status -eq 'Up' -and ($_.Name -match 'Clash|Mihomo|SingBox|Wintun|Meta' -or
+                                  $_.InterfaceDescription -match 'Clash|Mihomo|SingBox|Wintun|Meta')
+    }
+    if ($tuns) {
+        Write-Host ("   [警告] 检测到活动 TUN/VPN 虚拟网卡 ({0})，可能劫持 192.168.4.1 流量，建议暂时关闭代理 TUN 模式！" -f (($tuns | ForEach-Object { $_.Name }) -join ', ')) -ForegroundColor Yellow
+    }
+} catch {}
+
+$bindArgs = @()
+if ($HostIp -like '192.168.4.*') {
+    $localIp = $null
+    try {
+        $localIp = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+            Where-Object { $_.IPAddress -like '192.168.4.*' -and $_.IPAddress -ne $HostIp } |
+            Select-Object -First 1 -ExpandProperty IPAddress
+    } catch {}
+    if ($localIp) {
+        Write-Host "   自动绑定本机源地址: $localIp -> $HostIp`:8555" -ForegroundColor Green
+        $bindArgs = @("--bind", $localIp)
     } else {
-        throw "未能探测到可接受的版本标签，请检查 daikin! 热点连接或手动传入 -Version SV.02.00.01.xx"
+        Write-Host "   [警告] 未检测到本机 192.168.4.x 网卡地址，电脑可能尚未连上 daikin! 热点。" -ForegroundColor Yellow
     }
 }
 
-Write-Host "`n4) 开始上传树色固件 (期间切勿断电或切网)..." -ForegroundColor Cyan
-& $py @pyArgs $OtaPy $BinPath --host $HostIp --sha256 $sha --version $Version
-if ($LASTEXITCODE -ne 0) { throw "OTA 上传失败，请保持设备通电并检查日志" }
+$otaArgs = @($BinPath, "--host", $HostIp, "--sha256", $sha) + $bindArgs
+if ($Version) {
+    Write-Host "`n4) 使用指定版本标签 $Version 直接上传固件 (期间切勿断电或切网)..." -ForegroundColor Cyan
+    $otaArgs += @("--version", $Version)
+} else {
+    Write-Host "`n4) 正在向 $HostIp`:8555 自动探测版本并在收到 ToDo 后同连接上传 (期间切勿断电)..." -ForegroundColor Cyan
+    $otaArgs += @("--auto-version", "SV.02.00.01.16", "SV.02.00.01.50")
+}
+
+$oldEAP = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+    & $py @pyArgs $OtaPy @otaArgs
+    $rc = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $oldEAP
+}
+if ($rc -ne 0) { throw "OTA 探测或上传失败 (exit=$rc)，请保持设备通电并检查上方实时日志" }
 
 Write-Host "`n刷机完成！设备正在重启进入纯 BLE 树色固件（不再开启 daikin! 热点）。" -ForegroundColor Green
 Write-Host "建议用卡针长按背面 RESET 孔 5 秒做一次保险清绑，然后打开官方米家 App -> + -> 添加「树色空气检测仪（BLE）」。"
