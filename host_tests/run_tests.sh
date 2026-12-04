@@ -48,50 +48,63 @@ r3 = subprocess.run([sys.executable, ota_py, str(vp), "--sha256", "0" * 64, "--c
 assert r3.returncode != 0, "bad sha256 should be rejected"
 print("PASS: daikin_stock_ota.py --check-only checks passed.")
 
-import socket, struct, threading
-received = bytearray()
-srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-srv.bind(("127.0.0.1", 0))
-srv.listen(8)
-port = srv.getsockname()[1]
+import importlib.util, socket, struct, threading, time
+spec = importlib.util.spec_from_file_location("ota_mod", ota_py)
+ota_mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(ota_mod)
+assert ota_mod.version_range("SV.02.00.01.99", "SV.02.00.02.02") == [
+    "SV.02.00.01.99", "SV.02.00.02.00", "SV.02.00.02.01", "SV.02.00.02.02"]
 
-def mock_server():
-    for expect_ver, mode in [(b"SV.02.00.01.16", "rst"), (b"SV.02.00.01.17", "eof"), (b"SV.02.00.01.18", "todo")]:
-        c, _ = srv.accept()
-        with c:
-            assert c.recv(15) == b"Kit2 Version Up"
-            c.sendall(b"Okey")
-            assert c.recv(14) == expect_ver
-            if mode == "rst":
-                c.sendall(b"No")
-                c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-            elif mode == "eof":
-                c.sendall(b"No")
-            else:
-                c.sendall(b"ToDo")
-                while len(received) < len(valid):
-                    blk = c.recv(1024)
-                    assert blk, "unexpected EOF"
-                    received.extend(blk)
-                    c.sendall(struct.pack("<I", len(blk)))
-                assert c.recv(3) == b"End"
-                t = sum(received) & 0xffffffff
-                while t > 255:
-                    t = (t & 255) + (t >> 8)
-                chk = c.recv(1)
-                assert chk == bytes([(~t) & 255]), f"bad chk {chk!r}"
-                c.sendall(b"OK")
-    srv.close()
+def run_ota_mock(seq, delay_listen=0.0):
+    received = bytearray()
+    tmp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    tmp.bind(("127.0.0.1", 0))
+    port = tmp.getsockname()[1]
+    if delay_listen > 0:
+        tmp.close()
+    else:
+        tmp.listen(8)
+    def srv_fn():
+        s = tmp
+        if delay_listen > 0:
+            time.sleep(delay_listen)
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("127.0.0.1", port))
+            s.listen(8)
+        for expect_ver, mode in seq:
+            c, _ = s.accept()
+            with c:
+                assert c.recv(15) == b"Kit2 Version Up"; c.sendall(b"Okey")
+                got = c.recv(14); assert got == expect_ver, f"{got!r} != {expect_ver!r}"
+                if mode == "rst":
+                    c.sendall(b"No")
+                    c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                elif mode == "eof":
+                    c.sendall(b"No")
+                else:
+                    c.sendall(b"ToDo")
+                    while len(received) < len(valid):
+                        blk = c.recv(1024); assert blk; received.extend(blk)
+                        c.sendall(struct.pack("<I", len(blk)))
+                    assert c.recv(3) == b"End"
+                    t = sum(received) & 0xffffffff
+                    while t > 255: t = (t & 255) + (t >> 8)
+                    assert c.recv(1) == bytes([(~t) & 255]); c.sendall(b"OK")
+        s.close()
+    th = threading.Thread(target=srv_fn, daemon=True); th.start()
+    return port, th, received
 
-th = threading.Thread(target=mock_server, daemon=True)
-th.start()
-r4 = subprocess.run([sys.executable, ota_py, str(vp), "--host", "127.0.0.1", "--port", str(port),
-                     "--bind", "127.0.0.1", "--sha256", vsha, "--auto-version", "SV.02.00.01.16", "SV.02.00.01.20"],
+p1, th1, rec1 = run_ota_mock([(b"SV.02.00.01.99", "rst"), (b"SV.02.00.02.00", "eof"), (b"SV.02.00.02.01", "todo")])
+r4 = subprocess.run([sys.executable, ota_py, str(vp), "--host", "127.0.0.1", "--port", str(p1),
+                     "--bind", "127.0.0.1", "--sha256", vsha, "--auto-version", "SV.02.00.01.99", "SV.02.00.02.02"],
                     capture_output=True, text=True)
-th.join(timeout=15)
-assert r4.returncode == 0, f"--auto-version failed:\n{r4.stdout}\n{r4.stderr}"
-assert received == valid, "uploaded payload mismatch"
-print("PASS: daikin_stock_ota.py loopback RST/EOF/ToDo upload passed.")
+th1.join(timeout=15); assert r4.returncode == 0 and rec1 == valid, f"r4 err:\n{r4.stdout}\n{r4.stderr}"
+
+p2, th2, rec2 = run_ota_mock([(b"SV.02.00.01.50", "eof"), (b"SV.02.00.01.98", "rst"), (b"SV.02.00.02.20", "todo")], delay_listen=1.2)
+r5 = subprocess.run([sys.executable, ota_py, str(vp), "--host", "127.0.0.1", "--port", str(p2),
+                     "--wait-ota", "10", "--sha256", vsha, "--smart-version"], capture_output=True, text=True)
+th2.join(timeout=15); assert r5.returncode == 0 and rec2 == valid, f"r5 err:\n{r5.stdout}\n{r5.stderr}"
+print("PASS: daikin_stock_ota.py cross-octet, --wait-ota & --smart-version tests passed.")
 PY
 
 echo "ALL HOST TESTS PASSED."

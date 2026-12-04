@@ -4,12 +4,20 @@
 Python 3 standard library only. Tested stock: SV.02.00.01.15, BRY88AB151K.
 """
 import argparse
+import errno
 import hashlib
 from pathlib import Path
 import re
 import socket
 import struct
 import time
+
+SMART_VERSIONS = [
+    'SV.02.00.01.50', 'SV.02.00.01.98', 'SV.02.00.02.20',
+    'SV.02.00.02.50', 'SV.02.00.02.98', 'SV.02.00.03.50',
+    'SV.02.00.03.98', 'SV.02.00.05.50', 'SV.02.01.00.10',
+    'SV.03.00.00.01',
+]
 
 
 def receive(sock, count):
@@ -32,7 +40,13 @@ def exchange(sock, message, expected):
 
 def open_ota_socket(host, port=8555, bind_ip=None, timeout=10):
     source_addr = (bind_ip, 0) if bind_ip else None
-    sock = socket.create_connection((host, port), timeout=timeout, source_address=source_addr)
+    try:
+        sock = socket.create_connection((host, port), timeout=timeout, source_address=source_addr)
+    except OSError as error:
+        if bind_ip and error.errno == errno.EADDRNOTAVAIL:
+            sock = socket.create_connection((host, port), timeout=timeout)
+        else:
+            raise
     sock.settimeout(20)
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     return sock
@@ -69,7 +83,8 @@ def upload_stream(sock, image):
     print(f'Final response: {reply!r}', flush=True)
     if reply != b'OK':
         raise RuntimeError('OTA was rejected; do not assume the new image booted')
-    print('Transfer accepted. Verify the device version after reboot.', flush=True)
+    print('Transfer accepted (OK). Keep power connected!', flush=True)
+    print('注意：原厂校验写盘与重启切换约需 1~3 分钟，请耐心等待至 daikin!XXXX 热点自动消失。', flush=True)
 
 
 def upload(sock, image, version):
@@ -79,14 +94,26 @@ def upload(sock, image, version):
 
 
 def version_range(first, last):
-    pattern = r'SV\.\d{2}\.\d{2}\.\d{2}\.\d{2}'
-    if not all(re.fullmatch(pattern, value) for value in (first, last)):
+    pattern = r'SV\.(\d{2})\.(\d{2})\.(\d{2})\.(\d{2})'
+    m1 = re.fullmatch(pattern, first)
+    m2 = re.fullmatch(pattern, last)
+    if not m1 or not m2:
         raise ValueError('Version labels must have the form SV.02.00.01.16')
-    prefix, start = first.rsplit('.', 1)
-    other, end = last.rsplit('.', 1)
-    if prefix != other or int(start) > int(end):
-        raise ValueError('Use an ascending range with the same SV.xx.xx.xx prefix')
-    return [f'{prefix}.{number:02}' for number in range(int(start), int(end) + 1)]
+    def to_num(m):
+        a, b, c, d = (int(x) for x in m.groups())
+        return ((a * 100 + b) * 100 + c) * 100 + d
+    start, end = to_num(m1), to_num(m2)
+    if start > end:
+        raise ValueError('Use an ascending version range')
+    if end - start + 1 > 500:
+        raise ValueError('Version range exceeds 500 labels; use --smart-version instead')
+    out = []
+    for val in range(start, end + 1):
+        v, d = divmod(val, 100)
+        v, c = divmod(v, 100)
+        a, b = divmod(v, 100)
+        out.append(f'SV.{a:02d}.{b:02d}.{c:02d}.{d:02d}')
+    return out
 
 
 def probe(sock, version):
@@ -130,17 +157,45 @@ def net_error_hint(error, host, port):
     return ''
 
 
-def probe_attempt(host, port, bind_ip, version, keep_on_accept):
+def wait_ota_port(host, port, bind_ip, max_wait_s):
+    print(f'正在等待 {host}:{port} 原厂 OTA 服务就绪（最长 {max_wait_s} 秒）...', flush=True)
+    print('提示：未刷机前 daikin!XXXX 热点始终可见；请先按计时做 3 次 RESET 按压（按 2~5 秒、松 ~1 秒），就绪后自动开刷：', flush=True)
+    start = time.monotonic()
+    deadline = start + max_wait_s
+    next_log = 0
+    last_err = None
+    while True:
+        try:
+            sock = open_ota_socket(host, port, bind_ip, timeout=2)
+            elapsed = int(time.monotonic() - start)
+            print(f'  [{elapsed // 60:02d}:{elapsed % 60:02d}] 已连上 {host}:{port}！原厂 OTA 已就绪，立即握手...', flush=True)
+            return sock
+        except OSError as error:
+            last_err = error
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            elapsed = int(now - start)
+            if elapsed >= next_log:
+                print(f'  [{elapsed // 60:02d}:{elapsed % 60:02d} / {max_wait_s}s] {host}:{port} 暂未开启，继续等待（可重按 3 次×3 秒）...', flush=True)
+                next_log = elapsed + 3
+            time.sleep(min(1.5, max(0.1, deadline - now)))
+    raise RuntimeError(f'Timed out waiting {max_wait_s}s for {host}:{port}: {last_err}{net_error_hint(last_err, host, port)}')
+
+
+def probe_attempt(host, port, bind_ip, version, keep_on_accept, initial_sock=None):
     last_err = None
     for attempt in range(3):
         if attempt:
             delay = 0.5 if attempt == 1 else 1.5
             print(f'  重试第 {attempt} 次（等待 {delay}s）...', flush=True)
             time.sleep(delay)
-        sock = None
+        sock = initial_sock if (attempt == 0 and initial_sock is not None) else None
+        initial_sock = None
         keep_open = False
         try:
-            sock = open_ota_socket(host, port, bind_ip)
+            if sock is None:
+                sock = open_ota_socket(host, port, bind_ip)
             ok, reply, ending = probe(sock, version)
             keep_open = ok and keep_on_accept
             return ok, reply, ending, (sock if keep_open else None)
@@ -153,10 +208,11 @@ def probe_attempt(host, port, bind_ip, version, keep_on_accept):
     raise last_err
 
 
-def probe_versions(host, versions, port=8555, bind_ip=None, image=None):
+def probe_versions(host, versions, port=8555, bind_ip=None, image=None, wait_ota=0):
+    pending_sock = wait_ota_port(host, port, bind_ip, wait_ota) if wait_ota > 0 else None
     mode = '自动探测并在收到 ToDo 后立即同连接刷写' if image is not None else '只握手，不发送固件；不会切换 Wi-Fi'
     print(f'大金原厂版本标签探测（{mode}）。', flush=True)
-    print(f'范围：{versions[0]}～{versions[-1]}；目标 {host}:{port}'
+    print(f'候选列表：{versions[0]} .. {versions[-1]}（共 {len(versions)} 个）；目标 {host}:{port}'
           + (f' (源地址 {bind_ip})' if bind_ip else '') + '。', flush=True)
     rejected, accepted, failure, accepted_sock = None, None, None, None
     try:
@@ -165,8 +221,9 @@ def probe_versions(host, versions, port=8555, bind_ip=None, image=None):
                 time.sleep(0.5)
             print(f'测试 {version} ...', flush=True)
             try:
+                sock_in, pending_sock = pending_sock, None
                 ok, reply, ending, accepted_sock = probe_attempt(
-                    host, port, bind_ip, version, image is not None)
+                    host, port, bind_ip, version, image is not None, initial_sock=sock_in)
             except (OSError, RuntimeError) as error:
                 failure = error
                 print(f'  通信异常，已停止：{error}{net_error_hint(error, host, port)}', flush=True)
@@ -177,6 +234,8 @@ def probe_versions(host, versions, port=8555, bind_ip=None, image=None):
                 break
             rejected = version
     finally:
+        if pending_sock is not None:
+            pending_sock.close()
         print('观察结果：', flush=True)
         print(f'  最高明确拒绝标签：{rejected or "未观察到"}', flush=True)
         print(f'  首个接受标签：{accepted or "未观察到"}', flush=True)
@@ -222,37 +281,42 @@ def main():
                         help='Probe an inclusive same-prefix range, handshake only; never uploads firmware')
     parser.add_argument('--auto-version', nargs=2, metavar=('FIRST', 'LAST'),
                         help='Probe versions and upload immediately on the accepted ToDo socket')
+    parser.add_argument('--smart-version', action='store_true',
+                        help='Probe ascending milestone tags (covers 01.xx and 02.05+ units) and upload on ToDo')
+    parser.add_argument('--wait-ota', type=int, default=0, metavar='SECONDS',
+                        help='Wait up to SECONDS for port 8555 to open while pressing RESET 3x')
     parser.add_argument('--check-only', action='store_true', help='Validate file without network access')
     args = parser.parse_args()
     if args.probe_versions:
-        if args.image or args.sha256 or args.version or args.check_only or args.auto_version:
-            parser.error('--probe-versions cannot be combined with image, --sha256, --version, --auto-version or --check-only')
+        if args.image or args.sha256 or args.version or args.check_only or args.auto_version or args.smart_version:
+            parser.error('--probe-versions cannot be combined with image, --sha256, --version, --auto-version, --smart-version or --check-only')
         try:
             versions = version_range(*args.probe_versions)
         except ValueError as error:
             parser.error(str(error))
-        probe_versions(args.host, versions, port=args.port, bind_ip=args.bind)
+        probe_versions(args.host, versions, port=args.port, bind_ip=args.bind, wait_ota=args.wait_ota)
         return
-    if args.auto_version:
-        if not args.image or not args.sha256 or args.version or args.check_only:
-            parser.error('--auto-version requires image and --sha256, and cannot be combined with --version or --check-only')
+    if args.auto_version or args.smart_version:
+        if not args.image or not args.sha256 or args.version or args.check_only or (args.auto_version and args.smart_version):
+            parser.error('--auto-version / --smart-version requires image and --sha256, and is exclusive with --version / --check-only')
         try:
-            versions = version_range(*args.auto_version)
+            versions = SMART_VERSIONS if args.smart_version else version_range(*args.auto_version)
         except ValueError as error:
             parser.error(str(error))
         image = validate_image(parser, args.image, args.sha256)
-        probe_versions(args.host, versions, port=args.port, bind_ip=args.bind, image=image)
+        probe_versions(args.host, versions, port=args.port, bind_ip=args.bind, image=image, wait_ota=args.wait_ota)
         return
     if not args.image or not args.sha256:
         parser.error('Upload/check requires image and --sha256; use --probe-versions FIRST LAST for a handshake-only probe')
     if not args.check_only and not args.version:
-        parser.error('Upload requires --version or --auto-version FIRST LAST')
+        parser.error('Upload requires --version, --auto-version FIRST LAST, or --smart-version')
     image = validate_image(parser, args.image, args.sha256, args.version)
     if args.check_only:
         return
     print(f'Target: {args.host}:{args.port}. Keep power connected throughout.', flush=True)
     try:
-        with open_ota_socket(args.host, args.port, args.bind) as sock:
+        sock = wait_ota_port(args.host, args.port, args.bind, args.wait_ota) if args.wait_ota > 0 else open_ota_socket(args.host, args.port, args.bind)
+        with sock:
             upload(sock, image, args.version)
     except OSError as error:
         raise RuntimeError(f'{error}{net_error_hint(error, args.host, args.port)}') from error

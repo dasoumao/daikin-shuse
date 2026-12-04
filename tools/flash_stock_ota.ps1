@@ -37,13 +37,13 @@ Write-Host "1) 离线预检固件: $BinPath" -ForegroundColor Cyan
 & $py @pyArgs $OtaPy $BinPath --sha256 $sha --check-only
 if ($LASTEXITCODE -ne 0) { throw "固件校验失败，请确认使用的是应用镜像而非 factory.bin" }
 
-Write-Host "`n2) 请按以下步骤让大金传感器进入原厂 OTA 模式：" -ForegroundColor Yellow
-Write-Host "   a. 接通大金 BRY88AB151K 电源并等待 15 秒启动完成。"
-Write-Host "   b. 用卡针按背面 RESET 孔：按住 3 秒 -> 松开 0.5 秒（连续执行 3 次）。"
-Write-Host "      注意：每次按压 2~5 秒、间隔小于 2 秒；进入后请勿断电。"
-Write-Host "   c. 在 Windows Wi-Fi 中连接热点 daikin!xxxxxxxx，密码 12345678。"
-Write-Host "   d. 建议暂时取消家里 Wi-Fi 的自动连接，确保网关为 $HostIp。"
-Read-Host "`n确认电脑已连上 daikin! 热点后，按 Enter 开始探测与刷机"
+Write-Host "`n2) 请按以下实测步骤进入大金原厂 OTA 模式：" -ForegroundColor Yellow
+Write-Host "   a. 通电等 15 秒；注意：未刷机前 daikin!xxxxxxxx 热点随时可见，看到热点不代表已进 OTA。"
+Write-Host "   b. 先在 Windows 连上热点 daikin!xxxxxxxx（密码 12345678），并临时取消家里 Wi-Fi 自动连接。"
+Write-Host "   c. 建议用手机打开秒表操作背面 RESET 孔（设备无灯/声音反馈，按 2~5 秒、松开 <2 秒，共 3 次）："
+Write-Host "      参考节奏：0~3s 按住 -> 3~4s 松开 -> 4~7s 按住 -> 7~8s 松开 -> 8~11s 按住 -> 松开。"
+Write-Host "   d. 进入 OTA 后切勿断电！你可先按 Enter 启动 180 秒端口监听，再按秒表执行 3 次按压。"
+Read-Host "`n确认电脑已连上 daikin! 热点后，按 Enter 开始监听 8555 并刷机"
 
 Write-Host "`n3) 本机网络诊断与源地址绑定检查..." -ForegroundColor Cyan
 try {
@@ -83,13 +83,13 @@ if ($HostIp -like '192.168.4.*') {
     }
 }
 
-$otaArgs = @($BinPath, "--host", $HostIp, "--sha256", $sha) + $bindArgs
+$otaArgs = @($BinPath, "--host", $HostIp, "--sha256", $sha, "--wait-ota", "180") + $bindArgs
 if ($Version) {
-    Write-Host "`n4) 使用指定版本标签 $Version 直接上传固件 (期间切勿断电或切网)..." -ForegroundColor Cyan
+    Write-Host "`n4) 监听 $HostIp`:8555 就绪后使用版本标签 $Version 上传固件 (期间切勿断电)..." -ForegroundColor Cyan
     $otaArgs += @("--version", $Version)
 } else {
-    Write-Host "`n4) 正在向 $HostIp`:8555 自动探测版本并在收到 ToDo 后同连接上传 (期间切勿断电)..." -ForegroundColor Cyan
-    $otaArgs += @("--auto-version", "SV.02.00.01.16", "SV.02.00.01.50")
+    Write-Host "`n4) 监听 $HostIp`:8555 就绪后自动探测版本（兼容 01.xx / 02.06+）并同连接刷写 (切勿断电)..." -ForegroundColor Cyan
+    $otaArgs += @("--smart-version")
 }
 
 $oldEAP = $ErrorActionPreference
@@ -102,5 +102,6 @@ try {
 }
 if ($rc -ne 0) { throw "OTA 探测或上传失败 (exit=$rc)，请保持设备通电并检查上方实时日志" }
 
-Write-Host "`n刷机完成！设备正在重启进入纯 BLE 树色固件（不再开启 daikin! 热点）。" -ForegroundColor Green
+Write-Host "`n固件已上传并被接受（OK）！原厂后台校验写盘并重启需等待好几分钟，期间切勿断电！" -ForegroundColor Green
+Write-Host "当看到电脑上的 daikin!xxxxxxxx 热点自动消失（切换完成）后再继续："
 Write-Host "建议用卡针长按背面 RESET 孔 5 秒做一次保险清绑，然后打开官方米家 App -> + -> 添加「树色空气检测仪（BLE）」。"
