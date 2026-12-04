@@ -12,5 +12,3 @@ idf_component_register(
     REQUIRES mbedtls
     PRIV_REQUIRES esp_hw_support esp_system
 )
-
-target_compile_definitions(${COMPONENT_LIB} PRIVATE MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS)

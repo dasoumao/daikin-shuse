@@ -8,7 +8,7 @@ function Ensure-IdfEnv {
     if (Get-Command idf.py -ErrorAction SilentlyContinue) { return }
     $candidates = @()
     if ($env:IDF_PATH) { $candidates += $env:IDF_PATH }
-    foreach ($base in @("C:\Espressif\frameworks", "E:\ESP\.espressif", "$env:USERPROFILE\esp")) {
+    foreach ($base in @("C:\.espressif", "D:\.espressif", "C:\Espressif\frameworks", "E:\ESP\.espressif", "$env:USERPROFILE\esp")) {
         if (Test-Path $base) {
             $candidates += (Get-ChildItem -Path $base -Directory -Filter "esp-idf*" -ErrorAction SilentlyContinue | Sort-Object Name -Descending | ForEach-Object { $_.FullName })
             $candidates += (Get-ChildItem -Path $base -Directory -Filter "v*" -ErrorAction SilentlyContinue | Sort-Object Name -Descending | ForEach-Object { Join-Path $_.FullName "esp-idf" })
@@ -34,7 +34,15 @@ if ((Test-Path $sdk) -and -not (Select-String -Path $sdk -Pattern 'CONFIG_IDF_TA
 }
 
 idf.py build
-if ($LASTEXITCODE -ne 0) { throw "idf.py build 失败" }
+if ($LASTEXITCODE -ne 0) {
+    $errLog = Get-ChildItem -Path (Join-Path $Root "build\log") -Filter "idf_py_stderr_output_*" -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($errLog) {
+        Write-Host "`n--- 详细编译错误日志 ($($errLog.Name)) ---" -ForegroundColor Red
+        Get-Content $errLog.FullName -Tail 60
+    }
+    throw "idf.py build 失败"
+}
 
 $bin = Join-Path $Root "build\daikin_airm_ss006.bin"
 if (-not (Test-Path $bin)) { throw "未找到编译产物: $bin" }

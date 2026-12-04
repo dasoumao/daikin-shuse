@@ -1,0 +1,46 @@
+name: Build ESP32 Firmware (ESP-IDF v6.0.3)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-esp32:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v6.0.3
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build ESP32 application image
+        run: |
+          git config --global --add safe.directory "$PWD" || true
+          source /opt/esp/idf/export.sh
+          idf.py build
+
+      - name: Verify image header, size <= 1.5 MiB, and stock OTA compatibility
+        run: |
+          python3 - << 'PY'
+          import hashlib, pathlib, shutil, struct, subprocess, sys
+          bin_path = pathlib.Path("build/daikin_airm_ss006.bin")
+          data = bin_path.read_bytes()
+          assert len(data) <= 1572864, f"Too large: {len(data)}"
+          assert data[0] == 0xE9, f"Bad magic: {data[0]:#x}"
+          desc_magic = struct.unpack_from("<I", data, 0x20)[0]
+          assert desc_magic == 0xABCD5432, f"Bad app desc: {desc_magic:#x}"
+          sha = hashlib.sha256(data).hexdigest()
+          subprocess.run([sys.executable, "tools/daikin_stock_ota.py", str(bin_path), "--sha256", sha, "--check-only"], check=True)
+          dist = pathlib.Path("dist")
+          dist.mkdir(exist_ok=True)
+          shutil.copy2(bin_path, dist / "daikin_airm_ss006.bin")
+          (dist / "SHA256SUMS").write_text(f"{sha}  daikin_airm_ss006.bin\n")
+          print(f"OK: {len(data)} bytes, SHA256={sha}")
+          PY
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: daikin-airm-ss006-esp32
+          path: dist/
