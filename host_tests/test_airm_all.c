@@ -5,6 +5,7 @@
 
 #include "airm_logic.h"
 #include "daikin_config.h"
+#include "miot_ble/miot_auth.h"
 #include "miot_ble/miot_beacon.h"
 #include "miot_ble/miot_crypto.h"
 #include "miot_ble/miot_device.h"
@@ -302,6 +303,58 @@ static void test_did_display(void)
     CHECK(strcmp(out, "ABCD01EF") == 0, "binary did formats uppercase hex");
 }
 
+static uint8_t g_last_0010_code = 0;
+static int mock_notify_0010(void *u, const uint8_t *d, size_t len)
+{
+    (void)u;
+    if (len >= 1) g_last_0010_code = d[0];
+    return 0;
+}
+static int mock_keygen(void *ctx, uint8_t pk[64]) { (void)ctx; memset(pk, 0x42, 64); return 0; }
+static int mock_shared(void *ctx, const uint8_t pk[64], uint8_t sec[32])
+{
+    (void)ctx; (void)pk; memset(sec, 0x24, 32); return 0;
+}
+static void feed_ag2_parcel(miot_auth_t *a, uint8_t pkg, size_t total)
+{
+    uint8_t cnt = (uint8_t)((total + 17u) / 18u);
+    uint8_t st[6] = { 0x00, 0x00, 0x00, pkg, cnt, 0x00 };
+    miot_auth_on_0019(a, st, sizeof(st));
+    for (uint8_t i = 1; i <= cnt; i++) {
+        uint8_t f[20] = { i, 0x00 };
+        size_t chunk = (i < cnt) ? 18u : (total - (size_t)(i - 1u) * 18u);
+        miot_auth_on_0019(a, f, 2u + chunk);
+    }
+}
+
+static void test_auth_reg_variants(void)
+{
+    static const miot_crypto_ops_t ops = {
+        .hmac_sha256 = mock_hmac, .aes_ccm = mock_aes_ccm,
+        .ecdh_keygen = mock_keygen, .ecdh_shared = mock_shared,
+    };
+    miot_crypto_set_ops(&ops);
+    miot_auth_t a;
+    miot_auth_port_t ap = { .notify_0010 = mock_notify_0010, .notify_0019 = mock_notify };
+    miot_auth_init(&a, &ap);
+    miot_auth_prepare(&a);
+    g_last_0010_code = 0;
+    const uint8_t cmd_reg[4] = { 0xA2, 0, 0, 0 };
+    miot_auth_on_0010(&a, cmd_reg, 4);
+    CHECK(a.state == MIOT_AUTH_ST_REG_PUBKEY, "A2 enters REG_PUBKEY");
+    uint8_t ch_pk[4 + 64] = { 0x00, 0x00, 0x02, 0x00 };
+    miot_auth_on_0019(&a, ch_pk, sizeof(ch_pk));
+    CHECK(a.state == MIOT_AUTH_ST_REG_ENCDATA, "64B pubkey enters REG_ENCDATA");
+    uint8_t s16[4 + 16] = { 0x00, 0x00, 0x02, 0x01 };
+    miot_auth_on_0019(&a, s16, sizeof(s16));
+    CHECK(a.state == MIOT_AUTH_ST_REG_CERT, "16B encdata enters REG_CERT");
+    feed_ag2_parcel(&a, 0x07, 96u);
+    CHECK(a.bound == 1, "96B encrypted did variant sets bound=1");
+    feed_ag2_parcel(&a, 0x07, 180u);
+    CHECK(g_last_0010_code == MIOT_AUTH_R_REG_OK && a.state == MIOT_AUTH_ST_IDLE,
+          "180B cert variant completes registration with 0x11");
+}
+
 int main(void)
 {
     test_mac_derivation();
@@ -312,6 +365,7 @@ int main(void)
     test_co2_cal_parser();
     test_did_display();
     test_mibeacon_and_spec();
+    test_auth_reg_variants();
     printf("Executed %d assertions, failures=%d\n", g_tests, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

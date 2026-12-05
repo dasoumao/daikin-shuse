@@ -277,7 +277,7 @@ static void adv_start(void)
     int m = 0;
     mfr[m++] = 0x8F; mfr[m++] = 0x03;
     mfr[m++] = 0x30;
-    mfr[m++] = (uint8_t)(s_auth.bound ? 0x00 : 0x20);
+    mfr[m++] = (uint8_t)(s_auth.bound ? 0x29 : 0x28);
     mfr[m++] = (uint8_t)(AIRM_PID & 0xFF);
     mfr[m++] = (uint8_t)(AIRM_PID >> 8);
     mfr[m++] = (uint8_t)s_fcnt;
@@ -294,20 +294,24 @@ static void adv_start(void)
 
     struct ble_gap_adv_params p;
     memset(&p, 0, sizeof(p));
-    p.conn_mode = BLE_GAP_CONN_MODE_UND;
+    bool conn = gatt_miot_is_connected();
+    p.conn_mode = conn ? BLE_GAP_CONN_MODE_NON : BLE_GAP_CONN_MODE_UND;
     p.disc_mode = BLE_GAP_DISC_MODE_GEN;
-    if (win_active() || s_sched.ev_left > 0) {
+    if (conn) {
+        p.itvl_min = 160; p.itvl_max = 160;
+    } else if (win_active() || s_sched.ev_left > 0) {
         p.itvl_min = 48; p.itvl_max = 80;
     } else {
-        p.itvl_min = s_auth.bound ? 400 : 160;
-        p.itvl_max = s_auth.bound ? 400 : 320;
+        p.itvl_min = 160;
+        p.itvl_max = s_auth.bound ? 160 : 320;
     }
     ble_gap_adv_start(BLE_OWN_ADDR_PUBLIC, NULL, BLE_HS_FOREVER, &p, gap_event_cb, NULL);
 }
 
 static void adv_refresh(void)
 {
-    if (gatt_miot_is_connected() || maint_portal_is_active()) return;
+    if (maint_portal_is_active()) return;
+    if (gatt_miot_is_connected() && !s_auth.bound) return;
     if (ble_gap_adv_active()) ble_gap_adv_stop();
     adv_start();
 }
@@ -320,7 +324,18 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
         if (event->connect.status == 0) {
             gatt_miot_on_connect(event->connect.conn_handle, BLE_ATT_MTU_DFLT);
             ble_svc_gatt_changed(0x0001u, 0xFFFFu);
-            ble_gap_adv_stop();
+            if (ble_gap_adv_active()) ble_gap_adv_stop();
+            if (s_auth.bound) adv_start();
+            struct ble_gap_upd_params up = {
+                .itvl_min = 6,
+                .itvl_max = 16,
+                .latency = 0,
+                .supervision_timeout = 400,
+            };
+            ble_gap_update_params(event->connect.conn_handle, &up);
+#if MYNEWT_VAL(BLE_GATT_CLIENT)
+            ble_gattc_exchange_mtu(event->connect.conn_handle, NULL, NULL);
+#endif
         } else {
             adv_start();
         }
@@ -334,6 +349,7 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
             s_was_bound = s_auth.bound;
             build_frame(AIRM_SLOT_TEMP);
         }
+        if (ble_gap_adv_active()) ble_gap_adv_stop();
         adv_start();
         return 0;
     case BLE_GAP_EVENT_MTU:
@@ -599,14 +615,16 @@ void app_main(void)
                 push_all_props();
             }
             uint8_t slot = 0; bool is_ev = false;
-            if (airm_sched_next(&s_sched, t, gatt_miot_is_connected(), &slot, &is_ev)) {
+            bool pause_sched = gatt_miot_is_connected() && !s_auth.bound;
+            if (airm_sched_next(&s_sched, t, pause_sched, &slot, &is_ev)) {
                 (void)is_ev;
                 fcnt_advance();
                 if (build_frame(slot) >= 0) adv_refresh();
             }
             if ((uint32_t)(t - last_adv_wd) >= 2000u) {
                 last_adv_wd = t;
-                if (!gatt_miot_is_connected() && !ble_gap_adv_active()) {
+                if (!ble_gap_adv_active() &&
+                    (!gatt_miot_is_connected() || s_auth.bound)) {
                     adv_start();
                 }
             }

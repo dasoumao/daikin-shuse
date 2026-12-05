@@ -255,13 +255,13 @@ static void ra_on_data(miot_auth_t *a, const uint8_t *d, size_t len)
         return;
     }
     if ((a->state == MIOT_AUTH_ST_REG_CERT || a->state == MIOT_AUTH_ST_REG_ENCDATA) &&
-        len == 92) {
-        register_on_encrypted_did(a, d, len);        /* 米家 11.9.623：did 先于证书 */
+        len >= 88 && len <= 104) {
+        register_on_encrypted_did(a, d, len);        /* did(88B+) 支持不同 App 版本偏移 */
         return;
     }
     if ((a->state == MIOT_AUTH_ST_REG_CERT || a->state == MIOT_AUTH_ST_REG_ENCDATA) &&
-        (len == 24 || len == 163)) {
-        register_on_cert(a, len);                    /* 24B 旧版 / 163B(11.9.623 ag2 pkg=7) */
+        (len == 24 || (len >= 120 && len <= 240))) {
+        register_on_cert(a, len);                    /* 24B 旧版 / 163B+ iOS/安卓云证书 */
         return;
     }
     if (len == 4 && d[0] == 0x13 && d[1] == 0 && d[2] == 0 && d[3] == 0) {
@@ -636,9 +636,12 @@ static void on_ch_data(miot_auth_t *a, uint8_t seq, const uint8_t *d, size_t len
     if (a->psk_state != MIOT_PSK_IDLE && psk_on_payload(a, d, len)) return;
 
     /* 注册：channel data 直达业务层 */
-    if (a->state == MIOT_AUTH_ST_REG_PUBKEY && len == 64) { ra_on_data(a, d, len); return; }
-    if (a->state == MIOT_AUTH_ST_REG_ENCDATA && len == 16) { ra_on_data(a, d, len); return; }
-    if (a->state == MIOT_AUTH_ST_REG_CERT && len == 24)    { ra_on_data(a, d, len); return; }
+    if (a->state == MIOT_AUTH_ST_REG_PUBKEY ||
+        a->state == MIOT_AUTH_ST_REG_ENCDATA ||
+        a->state == MIOT_AUTH_ST_REG_CERT) {
+        ra_on_data(a, d, len);
+        return;
+    }
     /* 登录：短包走 channel single（seq=业务 pkg） */
     if ((a->state == MIOT_AUTH_ST_LOGIN_AWAIT_RAND && seq == 0x0B && len >= 16) ||
         (a->state == MIOT_AUTH_ST_LOGIN_SENT_CONF && seq == 0x0A && len >= 16)) {
