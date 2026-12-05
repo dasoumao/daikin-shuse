@@ -41,13 +41,17 @@ extern "C" {
 #define DAIKIN_HCHO_AUTO        0
 #define DAIKIN_HCHO_OFF         1
 
+/* CM1106 手动 CO2 校准参考浓度合法范围（ppm） */
+#define DAIKIN_CO2_CAL_MIN_PPM  400u
+#define DAIKIN_CO2_CAL_MAX_PPM  1500u
+
 /* 持久化用户配置（通过 Wi-Fi 维护网页或串口 CLI 修改） */
 typedef struct {
     uint32_t magic;                /* AIRM_MIGRATION_MAGIC */
     int16_t  temp_offset_x10;      /* 温度负偏移 0.1℃，默认 45（即 -4.5℃） */
     int16_t  hum_offset_x10;       /* 湿度微调 0.1%，默认 0 */
     uint16_t tvoc_ug_per_ppb_x10;  /* SGP30 换算系数，默认 30 (= 3.0 ug/m3/ppb = 0.003 mg/m3/ppb) */
-    uint16_t co2_cal_ppm;          /* 手动 CO2 校准基准（400 或 420 ppm） */
+    uint16_t co2_cal_ppm;          /* 手动 CO2 校准基准（400~1500 ppm，默认 420） */
     uint8_t  aqi_mode;             /* 0=IAQI, 1=PM2.5 原始值 */
     uint8_t  hcho_mode;            /* 0=自动探测, 1=禁用 */
     uint8_t  led_enable;           /* 1=启用前面板空气指示灯，0=熄灭 */

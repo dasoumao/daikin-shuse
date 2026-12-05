@@ -261,6 +261,22 @@ static void test_mibeacon_and_spec(void)
     CHECK(miot_device_send_props_changed(&dev, sv, 6) >= 0 && g_notify_count > 0, "spec props_changed notify ok");
 }
 
+static void test_co2_cal_parser(void)
+{
+    uint16_t ppm = 0;
+    CHECK(airm_parse_co2_cal_ppm("400", &ppm) && ppm == 400u, "parse min 400");
+    CHECK(airm_parse_co2_cal_ppm("420", &ppm) && ppm == 420u, "parse default 420");
+    CHECK(airm_parse_co2_cal_ppm(" 850 ", &ppm) && ppm == 850u, "parse trimmed 850");
+    CHECK(airm_parse_co2_cal_ppm("1500", &ppm) && ppm == 1500u, "parse max 1500");
+    CHECK(!airm_parse_co2_cal_ppm(NULL, &ppm), "reject NULL");
+    CHECK(!airm_parse_co2_cal_ppm("", &ppm), "reject empty");
+    CHECK(!airm_parse_co2_cal_ppm("399", &ppm), "reject 399");
+    CHECK(!airm_parse_co2_cal_ppm("1501", &ppm), "reject 1501");
+    CHECK(!airm_parse_co2_cal_ppm("420ppm", &ppm), "reject trailing text");
+    CHECK(!airm_parse_co2_cal_ppm("420 5", &ppm), "reject trailing number");
+    CHECK(!airm_parse_co2_cal_ppm("-400", &ppm), "reject negative");
+}
+
 int main(void)
 {
     test_mac_derivation();
@@ -268,6 +284,7 @@ int main(void)
     test_pm_and_iaqi();
     test_scheduler();
     test_button_fsm();
+    test_co2_cal_parser();
     test_mibeacon_and_spec();
     printf("Executed %d assertions, failures=%d\n", g_tests, g_fail);
     return g_fail == 0 ? 0 : 1;

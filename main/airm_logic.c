@@ -337,3 +337,20 @@ uint8_t airm_btn_hold_stage(const airm_btn_t *b, uint32_t now_ms)
     if (dur >= 5000u) return 1u;
     return 0u;
 }
+
+bool airm_parse_co2_cal_ppm(const char *s, uint16_t *out_ppm)
+{
+    if (!s || !out_ppm) return false;
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    if (*s < '0' || *s > '9') return false;
+    uint32_t val = 0;
+    while (*s >= '0' && *s <= '9') {
+        val = val * 10u + (uint32_t)(*s - '0');
+        if (val > DAIKIN_CO2_CAL_MAX_PPM) return false;
+        s++;
+    }
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    if (*s != '\0' || val < DAIKIN_CO2_CAL_MIN_PPM) return false;
+    *out_ppm = (uint16_t)val;
+    return true;
+}

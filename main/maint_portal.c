@@ -94,13 +94,13 @@ static const char INDEX_HTML[] =
 "<label>温度负偏移 (0.1℃, 默认45=-4.5℃)<input name='temp_off' type='number' min='0' max='100'></label>"
 "<label>湿度微调 (0.1%, 默认0)<input name='hum_off' type='number' min='-200' max='200'></label>"
 "<label>TVOC系数 (0.1 ug/m3/ppb, 默认30=0.003mg)<input name='tvoc_scale' type='number' min='5' max='100'></label>"
-"<label>CO2手动校准基准 (ppm)<select name='co2_cal'><option value='420'>420 ppm</option><option value='400'>400 ppm</option></select></label>"
+"<label>CO2手动校准基准 (400~1500 ppm, 默认420)<input name='co2_cal' type='number' min='400' max='1500' step='1'></label>"
 "<label>AQI槽位模式<select name='aqi_mode'><option value='0'>国标 IAQI (0-500)</option><option value='1'>PM2.5 原始值</option></select></label>"
 "<label>甲醛检测(ZE08)<select name='hcho_mode'><option value='0'>自动探测</option><option value='1'>禁用(恒0)</option></select></label>"
 "<label>前面板空气指示灯<select name='led'><option value='1'>启用</option><option value='0'>关闭</option></select></label>"
 "<div class='bs'><button type='submit'>保存参数</button></div></form>"
 "<div class='bs'>"
-"<button class='s' onclick=\"post('/api/cal_co2')\">校准 CO2 (需先室外静置10分钟)</button>"
+"<button class='s' onclick='doCalCo2()'>校准 CO2 (需先稳定10分钟)</button>"
 "<button onclick=\"post('/api/reset_tvoc')\">重置 TVOC 基线</button>"
 "<button onclick=\"post('/api/rotate_mac')\">轮换蓝牙MAC并重启</button>"
 "<button class='w' onclick=\"post('/api/unbind')\">解绑米家并重启</button>"
@@ -128,6 +128,11 @@ static const char INDEX_HTML[] =
 "const r=await(await fetch('/api/config',{method:'POST',body:p})).json();$('msg').textContent=r.msg||'已保存';load();};"
 "async function post(u){$('msg').textContent='执行中...';const r=await(await fetch(u,{method:'POST'})).json();"
 "$('msg').textContent=r.msg||'完成';}"
+"async function doCalCo2(){const v=Number($('cf').co2_cal.value);"
+"if(!Number.isInteger(v)||v<400||v>1500){$('msg').textContent='CO2校准基准须为 400~1500 ppm 整数';return;}"
+"$('msg').textContent='正在按 '+v+' ppm 校准 CO2...';"
+"const r=await(await fetch('/api/cal_co2',{method:'POST',body:'ppm='+v})).json();"
+"$('msg').textContent=r.msg||'完成';load();}"
 "async function doOta(){const f=$('fw').files[0];if(!f){alert('请选择 .bin 文件');return;}"
 "$('op').textContent='正在上传校验 '+f.size+' 字节，请勿断电...';"
 "const res=await fetch('/api/ota',{method:'POST',body:f});const j=await res.json();"
@@ -184,14 +189,19 @@ static esp_err_t h_config(httpd_req_t *req)
     int got = httpd_req_recv(req, body, len);
     if (got <= 0) return send_json(req, "{\"ok\":false,\"msg\":\"读取失败\"}");
     body[got] = '\0';
+    if (httpd_query_key_value(body, "co2_cal", v, sizeof(v)) == ESP_OK) {
+        uint16_t ppm = 0;
+        if (!airm_parse_co2_cal_ppm(v, &ppm)) {
+            return send_json(req, "{\"ok\":false,\"msg\":\"CO2校准基准须为 400~1500 ppm 整数\"}");
+        }
+        s_cfg.co2_cal_ppm = ppm;
+    }
     if (httpd_query_key_value(body, "temp_off", v, sizeof(v)) == ESP_OK)
         s_cfg.temp_offset_x10 = (int16_t)clamp_int(atoi(v), 0, 100);
     if (httpd_query_key_value(body, "hum_off", v, sizeof(v)) == ESP_OK)
         s_cfg.hum_offset_x10 = (int16_t)clamp_int(atoi(v), -200, 200);
     if (httpd_query_key_value(body, "tvoc_scale", v, sizeof(v)) == ESP_OK)
         s_cfg.tvoc_ug_per_ppb_x10 = (uint16_t)clamp_int(atoi(v), 5, 100);
-    if (httpd_query_key_value(body, "co2_cal", v, sizeof(v)) == ESP_OK)
-        s_cfg.co2_cal_ppm = (atoi(v) == 400) ? 400u : 420u;
     if (httpd_query_key_value(body, "aqi_mode", v, sizeof(v)) == ESP_OK)
         s_cfg.aqi_mode = (atoi(v) == 1) ? DAIKIN_AQI_MODE_PM25 : DAIKIN_AQI_MODE_IAQI;
     if (httpd_query_key_value(body, "hcho_mode", v, sizeof(v)) == ESP_OK)
@@ -206,8 +216,32 @@ static esp_err_t h_config(httpd_req_t *req)
 static esp_err_t h_cal_co2(httpd_req_t *req)
 {
     touch_activity();
+    if (req->content_len > 0) {
+        char body[64], v[24];
+        if (req->content_len >= (int)sizeof(body)) {
+            return send_json(req, "{\"ok\":false,\"msg\":\"请求体无效\"}");
+        }
+        int got = httpd_req_recv(req, body, req->content_len);
+        if (got <= 0) return send_json(req, "{\"ok\":false,\"msg\":\"读取失败\"}");
+        body[got] = '\0';
+        if (httpd_query_key_value(body, "ppm", v, sizeof(v)) == ESP_OK) {
+            uint16_t ppm = 0;
+            if (!airm_parse_co2_cal_ppm(v, &ppm)) {
+                return send_json(req, "{\"ok\":false,\"msg\":\"CO2校准基准须为 400~1500 ppm 整数\"}");
+            }
+            if (ppm != s_cfg.co2_cal_ppm) {
+                s_cfg.co2_cal_ppm = ppm;
+                save_cfg_nvs(&s_cfg);
+                daikin_sensors_apply_cfg(&s_cfg);
+            }
+        }
+    }
     int rc = daikin_sensors_calibrate_co2(s_cfg.co2_cal_ppm);
-    if (rc == 0) return send_json(req, "{\"ok\":true,\"msg\":\"CO2 校准成功！\"}");
+    if (rc == 0) {
+        char ok_msg[96];
+        snprintf(ok_msg, sizeof(ok_msg), "{\"ok\":true,\"msg\":\"CO2 已按 %u ppm 校准成功！\"}", s_cfg.co2_cal_ppm);
+        return send_json(req, ok_msg);
+    }
     if (rc == 1) return send_json(req, "{\"ok\":false,\"msg\":\"CO2 预热未满 180 秒，请稍候\"}");
     return send_json(req, "{\"ok\":false,\"msg\":\"CO2 串口校准失败\"}");
 }

@@ -100,6 +100,9 @@ static void init_nvs_and_cfg(void)
         nvs_flash_init();
         daikin_cfg_set_defaults(&s_cfg);
         save_cfg_nvs(&s_cfg);
+    } else if (s_cfg.co2_cal_ppm < DAIKIN_CO2_CAL_MIN_PPM ||
+               s_cfg.co2_cal_ppm > DAIKIN_CO2_CAL_MAX_PPM) {
+        s_cfg.co2_cal_ppm = 420u;
     }
 }
 
@@ -395,10 +398,19 @@ static void cli_task(void *arg)
                      s_bt_mac[0], s_bt_mac[1], s_bt_mac[2], s_bt_mac[3], s_bt_mac[4], s_bt_mac[5],
                      s_auth.bound, r.temp_c, r.hum_pct, r.pm25_ug_m3, r.aqi, r.co2_ppm,
                      r.tvoc_mg_m3, r.hcho_mg_m3);
-        } else if (!strcmp(line, "cal") || !strcmp(line, "cal 420")) {
-            daikin_sensors_calibrate_co2(420);
-        } else if (!strcmp(line, "cal 400")) {
-            daikin_sensors_calibrate_co2(400);
+        } else if (!strcmp(line, "cal")) {
+            daikin_sensors_calibrate_co2(s_cfg.co2_cal_ppm);
+        } else if (!strncmp(line, "cal ", 4)) {
+            uint16_t ppm = 0;
+            if (airm_parse_co2_cal_ppm(line + 4, &ppm)) {
+                s_cfg.co2_cal_ppm = ppm;
+                save_cfg_nvs(&s_cfg);
+                daikin_sensors_apply_cfg(&s_cfg);
+                daikin_sensors_calibrate_co2(ppm);
+            } else {
+                ESP_LOGW(TAG, "CO2校准基准须为 %u~%u ppm 整数",
+                         DAIKIN_CO2_CAL_MIN_PPM, DAIKIN_CO2_CAL_MAX_PPM);
+            }
         } else if (!strcmp(line, "reset_tvoc")) {
             daikin_sensors_reset_tvoc_baseline();
         } else if (!strcmp(line, "portal")) {
@@ -417,7 +429,7 @@ static void cli_task(void *arg)
         } else if (!strcmp(line, "reboot")) {
             esp_restart();
         } else if (!strcmp(line, "help")) {
-            ESP_LOGI(TAG, "CLI: info | cal [400|420] | reset_tvoc | portal | mac_next | unbind | factory | reboot");
+            ESP_LOGI(TAG, "CLI: info | cal [400..1500] | reset_tvoc | portal | mac_next | unbind | factory | reboot");
         }
     }
 }
