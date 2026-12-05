@@ -1,6 +1,7 @@
 #include "maint_portal.h"
 #include "daikin_sensors.h"
 #include "airm_logic.h"
+#include "gatt_miot.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +29,8 @@ static daikin_user_cfg_t s_cfg;
 static uint8_t s_bt_mac[6];
 static bool s_bound;
 static char s_did_hex[32];
+static uint32_t s_login_cnt;
+static gatt_miot_stats_t s_ble_stats;
 static int64_t s_last_http_us;
 static httpd_handle_t s_httpd;
 
@@ -114,7 +117,7 @@ static const char INDEX_HTML[] =
 "const $=id=>document.getElementById(id);"
 "let loaded=false;"
 "async function load(){try{const r=await(await fetch('/api/status')).json();"
-"$('meta').textContent=`固件: v${r.fw} | MAC: ${r.mac} | 米家: ${r.bound?'已绑定('+r.did+')':'未绑定'} | PM: ${r.pm_type} | SGP: ${r.sgp_hours}h${r.sgp_base?'(有基线)':''} | 运行: ${r.uptime}s`;"
+"$('meta').textContent=`固件: v${r.fw} | MAC: ${r.mac} | 米家: ${r.bound?'已绑定('+r.did+')':'未绑定'} | BLE: ${r.ble} | PM: ${r.pm_type} | SGP: ${r.sgp_hours}h${r.sgp_base?'(有基线)':''} | 运行: ${r.uptime}s`;"
 "$('vals').innerHTML=`"
 "<div class='m'>温度<b>${r.temp.toFixed(1)} ℃</b></div>"
 "<div class='m'>湿度<b>${r.hum.toFixed(1)} %</b></div>"
@@ -155,9 +158,14 @@ static esp_err_t h_status(httpd_req_t *req)
     daikin_sensors_get_readings(&r);
     const char *pm_s = (r.pm_type == AIRM_PM_2105) ? "PM2105" :
                        (r.pm_type == AIRM_PM_2005) ? "PM2005" : "未检出";
-    char buf[576];
+    char ble_s[72];
+    snprintf(ble_s, sizeof(ble_s), "连%lu/断%lu/登%lu 写10:%lu/19:%lu/1A:%lu",
+             (unsigned long)s_ble_stats.conn_cnt, (unsigned long)s_ble_stats.disc_cnt,
+             (unsigned long)s_login_cnt, (unsigned long)s_ble_stats.wr10,
+             (unsigned long)s_ble_stats.wr19, (unsigned long)s_ble_stats.wr1a);
+    char buf[680];
     snprintf(buf, sizeof(buf),
-        "{\"fw\":\"%s\",\"mac\":\"%02X:%02X:%02X:%02X:%02X:%02X\",\"bound\":%s,\"did\":\"%s\","
+        "{\"fw\":\"%s\",\"mac\":\"%02X:%02X:%02X:%02X:%02X:%02X\",\"bound\":%s,\"did\":\"%s\",\"ble\":\"%s\","
         "\"pm_type\":\"%s\",\"uptime\":%lu,\"sgp_hours\":%lu,\"sgp_base\":%s,"
         "\"temp\":%.1f,\"hum\":%.1f,\"pm25\":%u,\"aqi\":%u,\"co2\":%u,\"co2_warm\":%s,"
         "\"tvoc\":%.3f,\"tvoc_ppb\":%u,\"tvoc_warm\":%s,\"hcho\":%.3f,\"hcho_det\":%s,"
@@ -165,7 +173,7 @@ static esp_err_t h_status(httpd_req_t *req)
         "\"aqi_mode\":%u,\"hcho_mode\":%u,\"led\":%u}}",
         AIRM_FW_VERSION,
         s_bt_mac[0], s_bt_mac[1], s_bt_mac[2], s_bt_mac[3], s_bt_mac[4], s_bt_mac[5],
-        s_bound ? "true" : "false", s_did_hex, pm_s,
+        s_bound ? "true" : "false", s_did_hex, ble_s, pm_s,
         (unsigned long)r.uptime_sec, (unsigned long)r.sgp_hours,
         r.sgp_base_valid ? "true" : "false",
         r.temp_c, r.hum_pct, r.pm25_ug_m3, r.aqi, r.co2_ppm,
@@ -361,13 +369,16 @@ static void portal_watchdog_task(void *arg)
 bool maint_portal_is_active(void) { return s_active; }
 
 void maint_portal_start(const daikin_user_cfg_t *cfg, const uint8_t bt_mac_msb[6],
-                        bool bound, const char *did_hex)
+                        bool bound, const char *did_hex, uint32_t login_cnt)
 {
     if (s_active) return;
     s_active = true;
     s_cfg = *cfg;
     memcpy(s_bt_mac, bt_mac_msb, 6);
     s_bound = bound;
+    s_login_cnt = login_cnt;
+    memset(&s_ble_stats, 0, sizeof(s_ble_stats));
+    gatt_miot_get_stats(&s_ble_stats);
     strncpy(s_did_hex, did_hex ? did_hex : "none", sizeof(s_did_hex) - 1);
     s_did_hex[sizeof(s_did_hex) - 1] = '\0';
     touch_activity();

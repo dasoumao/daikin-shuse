@@ -51,7 +51,9 @@ static uint32_t s_fcnt_reserved_end;
 static uint8_t  s_frame[32];
 static uint8_t  s_flen;
 static uint32_t s_wake_until;
+static uint32_t s_solicit_until;
 static int      s_logged_in;
+static uint32_t s_login_cnt;
 static int      s_was_bound;
 static volatile bool s_portal_req;
 
@@ -61,9 +63,11 @@ static uint16_t p_aqi  = 25;
 static float    p_tvoc = 0.05f;
 static uint16_t p_co2  = 550;
 static float    p_hcho = 0.00f;
+static uint8_t  p_light_buzz = 1;
 
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000LL); }
 static bool win_active(void) { return s_wake_until && (int32_t)(s_wake_until - now_ms()) > 0; }
+static bool solicit_active(void) { return s_solicit_until && (int32_t)(s_solicit_until - now_ms()) > 0; }
 static uint32_t port_time_now(void *u) { (void)u; return now_ms(); }
 
 static void save_cfg_nvs(const daikin_user_cfg_t *cfg)
@@ -182,12 +186,13 @@ static int port_random(void *user, uint8_t *out, size_t len)
 }
 
 static miot_prop_t s_props[] = {
-    { 3, 1001, MIOT_TYPE_FLOAT, MIOT_PROP_R, 4, &p_temp, 0, 0, NULL, "temperature" },
-    { 3, 1008, MIOT_TYPE_FLOAT, MIOT_PROP_R, 4, &p_hum,  0, 0, NULL, "humidity" },
-    { 3, 1028, MIOT_TYPE_U16,   MIOT_PROP_R, 4, &p_aqi,  0, 600, NULL, "aqi" },
-    { 3, 1031, MIOT_TYPE_FLOAT, MIOT_PROP_R, 4, &p_tvoc, 0, 0, NULL, "tvoc" },
-    { 3, 1029, MIOT_TYPE_U16,   MIOT_PROP_R, 4, &p_co2,  0, 8000, NULL, "co2" },
-    { 3, 1030, MIOT_TYPE_FLOAT, MIOT_PROP_R, 4, &p_hcho, 0, 0, NULL, "hcho" },
+    { 3, 1001, MIOT_TYPE_FLOAT, MIOT_PROP_R,  4, &p_temp, 0, 0, NULL, "temperature" },
+    { 3, 1008, MIOT_TYPE_FLOAT, MIOT_PROP_R,  4, &p_hum,  0, 0, NULL, "humidity" },
+    { 3, 1028, MIOT_TYPE_U16,   MIOT_PROP_R,  2, &p_aqi,  0, 600, NULL, "aqi" },
+    { 3, 1031, MIOT_TYPE_FLOAT, MIOT_PROP_R,  4, &p_tvoc, 0, 0, NULL, "tvoc" },
+    { 3, 1029, MIOT_TYPE_U16,   MIOT_PROP_R,  2, &p_co2,  0, 8000, NULL, "co2" },
+    { 3, 1030, MIOT_TYPE_FLOAT, MIOT_PROP_R,  4, &p_hcho, 0, 0, NULL, "hcho" },
+    { 4, 2,    MIOT_TYPE_U8,    MIOT_PROP_RW, 1, &p_light_buzz, 0, 255, NULL, "light_buzz" },
 };
 
 static void sync_prop_vars(const daikin_readings_t *r)
@@ -246,7 +251,7 @@ static int build_frame(uint8_t slot)
     size_t n = encode_slot(objs, slot);
     int fl = miot_beacon_frame_v5_nomac(&cfg, s_fcnt, objs, n, s_frame, sizeof(s_frame));
     if (fl < 0) return fl;
-    if (win_active()) s_frame[1] = 0x5B;
+    if (solicit_active()) s_frame[1] = 0x5B;
     s_flen = (uint8_t)fl;
     return fl;
 }
@@ -255,7 +260,7 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg);
 
 static void adv_start(void)
 {
-    if (ble_gap_adv_active() || maint_portal_is_active()) return;
+    if (ble_gap_adv_active() || gatt_miot_is_connected() || maint_portal_is_active()) return;
     static const ble_uuid16_t uuid_fe95 = BLE_UUID16_INIT(0xFE95);
 
     uint8_t sd[32];
@@ -294,12 +299,9 @@ static void adv_start(void)
 
     struct ble_gap_adv_params p;
     memset(&p, 0, sizeof(p));
-    bool conn = gatt_miot_is_connected();
-    p.conn_mode = conn ? BLE_GAP_CONN_MODE_NON : BLE_GAP_CONN_MODE_UND;
+    p.conn_mode = BLE_GAP_CONN_MODE_UND;
     p.disc_mode = BLE_GAP_DISC_MODE_GEN;
-    if (conn) {
-        p.itvl_min = 160; p.itvl_max = 160;
-    } else if (win_active() || s_sched.ev_left > 0) {
+    if (win_active() || s_sched.ev_left > 0) {
         p.itvl_min = 48; p.itvl_max = 80;
     } else {
         p.itvl_min = 160;
@@ -310,8 +312,7 @@ static void adv_start(void)
 
 static void adv_refresh(void)
 {
-    if (maint_portal_is_active()) return;
-    if (gatt_miot_is_connected() && !s_auth.bound) return;
+    if (gatt_miot_is_connected() || maint_portal_is_active()) return;
     if (ble_gap_adv_active()) ble_gap_adv_stop();
     adv_start();
 }
@@ -323,9 +324,7 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
     case BLE_GAP_EVENT_CONNECT:
         if (event->connect.status == 0) {
             gatt_miot_on_connect(event->connect.conn_handle, BLE_ATT_MTU_DFLT);
-            ble_svc_gatt_changed(0x0001u, 0xFFFFu);
-            if (ble_gap_adv_active()) ble_gap_adv_stop();
-            if (s_auth.bound) adv_start();
+            ble_gap_adv_stop();
             struct ble_gap_upd_params up = {
                 .itvl_min = 6,
                 .itvl_max = 16,
@@ -349,7 +348,6 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
             s_was_bound = s_auth.bound;
             build_frame(AIRM_SLOT_TEMP);
         }
-        if (ble_gap_adv_active()) ble_gap_adv_stop();
         adv_start();
         return 0;
     case BLE_GAP_EVENT_MTU:
@@ -505,6 +503,7 @@ static void handle_btn_event(airm_btn_event_t ev, uint32_t t)
     if (ev == AIRM_BTN_CLICK_1) {
         if (maint_portal_is_active()) { esp_restart(); }
         s_wake_until = t + WAKE_WINDOW_MS;
+        s_solicit_until = t + WAKE_WINDOW_MS;
         ESP_LOGI(TAG, "短按唤醒 120s 连接窗口");
         if (build_frame(AIRM_SLOT_TEMP) >= 0) adv_refresh();
     } else if (ev == AIRM_BTN_CLICK_3) {
@@ -560,7 +559,7 @@ void app_main(void)
     uint32_t last_sens = t_boot, last_gatt = t_boot, last_adv_wd = t_boot;
     uint32_t next_login_push = 0;
     int login_pushes_left = 0;
-    bool win_was = true;
+    bool win_was = true, sol_was = false;
 
     for (;;) {
         uint32_t t = now_ms();
@@ -578,31 +577,34 @@ void app_main(void)
             if (s_auth.bound) {
                 airm_format_did_display(s_auth.id.did, did_disp, sizeof(did_disp));
             }
-            maint_portal_start(&s_cfg, s_bt_mac, s_auth.bound, did_disp);
+            maint_portal_start(&s_cfg, s_bt_mac, s_auth.bound, did_disp, s_login_cnt);
         }
 
         if (!maint_portal_is_active()) {
             miot_auth_poll(&s_auth, t);
             if (s_auth.logged_in && !s_logged_in) {
                 s_logged_in = 1;
+                s_login_cnt++;
                 miot_device_set_session_keys(&s_dev, miot_auth_session_keys(&s_auth));
                 sync_prop_vars(&r);
-                push_all_props();
-                login_pushes_left = 2;
-                next_login_push = t + 300u;
+                last_gatt = t;
+                login_pushes_left = 3;
+                next_login_push = t + 350u;
             }
             if (login_pushes_left > 0 && (int32_t)(t - next_login_push) >= 0) {
+                sync_prop_vars(&r);
                 push_all_props();
                 login_pushes_left--;
-                next_login_push = t + 700u;
+                next_login_push = t + ((login_pushes_left == 2) ? 650u : 1000u);
             }
             if (s_auth.bound != s_was_bound) {
                 s_was_bound = s_auth.bound;
                 if (build_frame(AIRM_SLOT_TEMP) >= 0) adv_refresh();
             }
-            bool win_now = win_active();
-            if (win_was && !win_now && build_frame(AIRM_SLOT_TEMP) >= 0) adv_refresh();
-            win_was = win_now;
+            bool win_now = win_active(), sol_now = solicit_active();
+            if (((win_was && !win_now) || (sol_was && !sol_now)) &&
+                build_frame(AIRM_SLOT_TEMP) >= 0) adv_refresh();
+            win_was = win_now; sol_was = sol_now;
 
             if ((uint32_t)(t - last_sens) >= 2000u) {
                 last_sens = t;
@@ -610,21 +612,20 @@ void app_main(void)
                 airm_sched_update_values(&s_sched, t, p_temp, p_hum, p_aqi, p_tvoc, p_co2, p_hcho,
                                          (r.flags & DAIKIN_F_TVOC) != 0);
             }
-            if (gatt_miot_is_connected() && s_logged_in && (uint32_t)(t - last_gatt) >= 5000u) {
+            if (gatt_miot_is_connected() && s_logged_in && (uint32_t)(t - last_gatt) >= 4000u) {
                 last_gatt = t;
+                sync_prop_vars(&r);
                 push_all_props();
             }
             uint8_t slot = 0; bool is_ev = false;
-            bool pause_sched = gatt_miot_is_connected() && !s_auth.bound;
-            if (airm_sched_next(&s_sched, t, pause_sched, &slot, &is_ev)) {
+            if (airm_sched_next(&s_sched, t, gatt_miot_is_connected(), &slot, &is_ev)) {
                 (void)is_ev;
                 fcnt_advance();
                 if (build_frame(slot) >= 0) adv_refresh();
             }
             if ((uint32_t)(t - last_adv_wd) >= 2000u) {
                 last_adv_wd = t;
-                if (!ble_gap_adv_active() &&
-                    (!gatt_miot_is_connected() || s_auth.bound)) {
+                if (!gatt_miot_is_connected() && !ble_gap_adv_active()) {
                     adv_start();
                 }
             }

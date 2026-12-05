@@ -16,9 +16,6 @@ static const ble_uuid16_t s_c04_uuid = BLE_UUID16_INIT(0x0004);
 static const ble_uuid16_t s_c10_uuid = BLE_UUID16_INIT(0x0010);
 static const ble_uuid16_t s_c13_uuid = BLE_UUID16_INIT(0x0013);
 static const ble_uuid16_t s_c14_uuid = BLE_UUID16_INIT(0x0014);
-static const ble_uuid16_t s_c16_uuid = BLE_UUID16_INIT(0x0016);
-static const ble_uuid16_t s_c17_uuid = BLE_UUID16_INIT(0x0017);
-static const ble_uuid16_t s_c18_uuid = BLE_UUID16_INIT(0x0018);
 static const ble_uuid16_t s_c19_uuid = BLE_UUID16_INIT(0x0019);
 static const ble_uuid16_t s_c1a_uuid = BLE_UUID16_INIT(0x001A);
 static const ble_uuid16_t s_c1b_uuid = BLE_UUID16_INIT(0x001B);
@@ -28,7 +25,7 @@ static miot_device_t *s_dev;
 static uint16_t s_conn = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t s_mtu = BLE_ATT_MTU_DFLT;
 static uint16_t s_h01, s_h02, s_h04, s_h10, s_h13, s_h14;
-static uint16_t s_h16, s_h17, s_h18, s_h19, s_h1a, s_h1b;
+static uint16_t s_h19, s_h1a, s_h1b;
 static uint8_t  s_sub[96];
 static uint16_t s_auth_chan;
 static uint16_t s_spec_chan;
@@ -37,6 +34,7 @@ static const char s_fw_ver[] = "9.9.9_9999";
 static uint8_t  s_devid[20];
 static uint8_t  s_devid_len;
 static uint32_t s_wr10, s_wr19, s_wr1a, s_wr1b;
+static gatt_miot_stats_t s_tot;
 
 static int is_sub(uint16_t h)
 {
@@ -105,12 +103,6 @@ static int gatt_access(uint16_t conn_handle, uint16_t attr_handle,
             static const uint8_t z16[16] = { 0 };
             return os_mbuf_append(ctxt->om, id ? id->bind_key : z16, 16);
         }
-        case 0x0016:
-        case 0x0017:
-        case 0x0018: {
-            static const uint8_t z = 0;
-            return os_mbuf_append(ctxt->om, &z, 1);
-        }
         case 0x001B: {
             static const uint8_t spec_ver = 0x02;
             return os_mbuf_append(ctxt->om, &spec_ver, 1);
@@ -139,7 +131,7 @@ static int gatt_access(uint16_t conn_handle, uint16_t attr_handle,
         }
         break;
     case 0x0010:
-        s_wr10++;
+        s_wr10++; s_tot.wr10++;
         ESP_LOGI(TAG, "wr 0010 #%lu len=%u cmd=%02X",
                  (unsigned long)s_wr10, got, got ? buf[0] : 0);
         if (is_auth_cmd(buf, got)) {
@@ -150,12 +142,12 @@ static int gatt_access(uint16_t conn_handle, uint16_t attr_handle,
         }
         break;
     case 0x0019:
-        s_wr19++;
+        s_wr19++; s_tot.wr19++;
         s_auth_chan = s_h19;
         if (s_auth) miot_auth_on_0019(s_auth, buf, got);
         break;
     case 0x001A:
-        s_wr1a++;
+        s_wr1a++; s_tot.wr1a++;
         ESP_LOGI(TAG, "wr 001A #%lu len=%u cmd=%02X",
                  (unsigned long)s_wr1a, got, got ? buf[0] : 0);
         if (s_auth && !miot_auth_is_logged_in(s_auth)) {
@@ -167,7 +159,7 @@ static int gatt_access(uint16_t conn_handle, uint16_t attr_handle,
         }
         break;
     case 0x001B:
-        s_wr1b++;
+        s_wr1b++; s_tot.wr1b++;
         if (s_auth && !miot_auth_is_logged_in(s_auth)) {
             s_auth_chan = s_h1b;
             miot_auth_on_0019(s_auth, buf, got);
@@ -177,9 +169,6 @@ static int gatt_access(uint16_t conn_handle, uint16_t attr_handle,
         }
         break;
     case 0x0001:
-    case 0x0016:
-    case 0x0017:
-    case 0x0018:
         break;
     default:
         ESP_LOGW(TAG, "wr %04X len=%u (ignored)", u, got);
@@ -188,7 +177,6 @@ static int gatt_access(uint16_t conn_handle, uint16_t attr_handle,
     return 0;
 }
 
-#define CHR_RW_N (BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP | BLE_GATT_CHR_F_NOTIFY)
 #define CHR_W_N  (BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP | BLE_GATT_CHR_F_NOTIFY)
 #define CHR_RW   (BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP)
 
@@ -199,9 +187,6 @@ static const struct ble_gatt_chr_def s_chrs[] = {
     { .uuid = &s_c10_uuid.u, .access_cb = gatt_access, .flags = CHR_W_N,             .val_handle = &s_h10 },
     { .uuid = &s_c13_uuid.u, .access_cb = gatt_access, .flags = CHR_RW,              .val_handle = &s_h13 },
     { .uuid = &s_c14_uuid.u, .access_cb = gatt_access, .flags = BLE_GATT_CHR_F_READ, .val_handle = &s_h14 },
-    { .uuid = &s_c16_uuid.u, .access_cb = gatt_access, .flags = CHR_RW_N,            .val_handle = &s_h16 },
-    { .uuid = &s_c17_uuid.u, .access_cb = gatt_access, .flags = CHR_RW_N,            .val_handle = &s_h17 },
-    { .uuid = &s_c18_uuid.u, .access_cb = gatt_access, .flags = CHR_RW_N,            .val_handle = &s_h18 },
     { .uuid = &s_c19_uuid.u, .access_cb = gatt_access, .flags = CHR_W_N,             .val_handle = &s_h19 },
     { .uuid = &s_c1a_uuid.u, .access_cb = gatt_access, .flags = CHR_W_N,             .val_handle = &s_h1a },
     { .uuid = &s_c1b_uuid.u, .access_cb = gatt_access, .flags = CHR_W_N,             .val_handle = &s_h1b },
@@ -236,6 +221,7 @@ void gatt_miot_on_connect(uint16_t conn_handle, uint16_t mtu)
     s_conn = conn_handle;
     s_mtu = mtu ? mtu : BLE_ATT_MTU_DFLT;
     s_wr10 = s_wr19 = s_wr1a = s_wr1b = 0;
+    s_tot.conn_cnt++;
     s_auth_chan = 0;
     s_spec_chan = 0;
     memset(s_sub, 0, sizeof(s_sub));
@@ -247,6 +233,7 @@ void gatt_miot_on_disconnect(void)
     ESP_LOGI(TAG, "BLE disconnect wr(10=%lu 19=%lu 1A=%lu 1B=%lu)",
              (unsigned long)s_wr10, (unsigned long)s_wr19,
              (unsigned long)s_wr1a, (unsigned long)s_wr1b);
+    s_tot.disc_cnt++;
     s_conn = BLE_HS_CONN_HANDLE_NONE;
     s_mtu = BLE_ATT_MTU_DFLT;
     s_auth_chan = 0;
@@ -256,9 +243,13 @@ void gatt_miot_on_disconnect(void)
 
 void gatt_miot_dump_handles(void)
 {
-    ESP_LOGI(TAG, "FE95 handles: 01=%u 02=%u 04=%u 10=%u 13=%u 14=%u 16=%u 17=%u 18=%u 19=%u 1A=%u 1B=%u",
-             s_h01, s_h02, s_h04, s_h10, s_h13, s_h14,
-             s_h16, s_h17, s_h18, s_h19, s_h1a, s_h1b);
+    ESP_LOGI(TAG, "FE95 handles: 01=%u 02=%u 04=%u 10=%u 13=%u 14=%u 19=%u 1A=%u 1B=%u",
+             s_h01, s_h02, s_h04, s_h10, s_h13, s_h14, s_h19, s_h1a, s_h1b);
+}
+
+void gatt_miot_get_stats(gatt_miot_stats_t *out)
+{
+    if (out) *out = s_tot;
 }
 
 void gatt_miot_on_mtu(uint16_t mtu)
@@ -298,7 +289,7 @@ static int notify_chr(uint16_t handle, const uint8_t *d, size_t len)
 int gatt_miot_notify_spec(void *user, const uint8_t *d, size_t len)
 {
     (void)user;
-    uint16_t h = pick_chan(s_spec_chan, s_h1a, s_h10, s_h10);
+    uint16_t h = pick_chan(s_spec_chan, s_h10, s_h1a, s_h10);
     int rc = notify_chr(h, d, len);
     if (rc != 0) ESP_LOGW(TAG, "spec notify %uB -> h%u rc=%d", (unsigned)len, h, rc);
     return rc;

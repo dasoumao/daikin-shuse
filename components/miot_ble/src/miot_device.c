@@ -185,10 +185,10 @@ static void fill_value(miot_spec_value_t *v, uint8_t siid, uint16_t piid,
     case MIOT_TYPE_U8:
     case MIOT_TYPE_I8:    v->val.u8 = *(const uint8_t *)src; break;
     case MIOT_TYPE_U16:
-    case MIOT_TYPE_I16:   v->val.u16 = *(const uint16_t *)src; break;
+    case MIOT_TYPE_I16:   memcpy(&v->val.u16, src, 2); break;
     case MIOT_TYPE_U32:
-    case MIOT_TYPE_I32:   v->val.u32 = *(const uint32_t *)src; break;
-    case MIOT_TYPE_FLOAT: v->val.f = *(const float *)src; break;
+    case MIOT_TYPE_I32:   memcpy(&v->val.u32, src, 4); break;
+    case MIOT_TYPE_FLOAT: memcpy(&v->val.f, src, 4); break;
     default: break;
     }
 }
@@ -206,14 +206,7 @@ static void handle_get(miot_device_t *d, const miot_spec_packet_t *pkt)
 
         miot_prop_t *mp = miot_props_find(d->props, d->prop_cnt, siid, piid);
         if (mp) {
-            /* 从本地存储读出再按声明类型编码。★按 size 精确读：
-             * size=2(u16) 若按 int32 读会把相邻变量的字节一起读进来
-             * （磁吸灯实测：GET 回包高位错乱）。 */
-            int32_t iv;
-            if (mp->size == 1)      iv = (int32_t)(*(uint8_t *)mp->ptr);
-            else if (mp->size == 2) iv = (int32_t)(*(uint16_t *)mp->ptr);
-            else                    iv = *(int32_t *)mp->ptr;
-            fill_value(&vals[i], siid, piid, mp->type, 0, &iv);
+            fill_value(&vals[i], siid, piid, mp->type, 0, mp->ptr);
             continue;
         }
         if (d->on_get && d->on_get(d->user, siid, piid, &vals[i])) {

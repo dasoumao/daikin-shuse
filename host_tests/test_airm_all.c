@@ -42,11 +42,18 @@ static int mock_aes_ccm(void *ctx, int enc, const uint8_t key[16], const uint8_t
 
 static size_t g_notify_count = 0;
 static size_t g_last_notify_len = 0;
+static uint8_t g_ag_rx[256];
+static size_t g_ag_len = 0;
 static int mock_notify(void *u, const uint8_t *d, size_t len)
 {
-    (void)u; (void)d;
+    (void)u;
     g_notify_count++;
     g_last_notify_len = len;
+    if (len > 2 && !(len >= 4 && d[0] == 0 && d[1] == 0) &&
+        g_ag_len + (len - 2) <= sizeof(g_ag_rx)) {
+        memcpy(g_ag_rx + g_ag_len, d + 2, len - 2);
+        g_ag_len += len - 2;
+    }
     return 0;
 }
 
@@ -242,18 +249,20 @@ static void test_mibeacon_and_spec(void)
 
     float pt = 25.6f, ph = 55.0f, ptv = 0.12f, phc = 0.03f;
     uint16_t paqi = 42, pco2 = 520;
-    miot_prop_t props[6] = {
-        { 3, 1001, MIOT_TYPE_FLOAT, MIOT_PROP_R, 4, &pt,   0, 0, NULL, "t" },
-        { 3, 1008, MIOT_TYPE_FLOAT, MIOT_PROP_R, 4, &ph,   0, 0, NULL, "h" },
-        { 3, 1028, MIOT_TYPE_U16,   MIOT_PROP_R, 4, &paqi, 0, 600, NULL, "aqi" },
-        { 3, 1031, MIOT_TYPE_FLOAT, MIOT_PROP_R, 4, &ptv,  0, 0, NULL, "tvoc" },
-        { 3, 1029, MIOT_TYPE_U16,   MIOT_PROP_R, 4, &pco2, 0, 8000, NULL, "co2" },
-        { 3, 1030, MIOT_TYPE_FLOAT, MIOT_PROP_R, 4, &phc,  0, 0, NULL, "hcho" },
+    uint8_t plb = 1;
+    miot_prop_t props[7] = {
+        { 3, 1001, MIOT_TYPE_FLOAT, MIOT_PROP_R,  4, &pt,   0, 0, NULL, "t" },
+        { 3, 1008, MIOT_TYPE_FLOAT, MIOT_PROP_R,  4, &ph,   0, 0, NULL, "h" },
+        { 3, 1028, MIOT_TYPE_U16,   MIOT_PROP_R,  2, &paqi, 0, 600, NULL, "aqi" },
+        { 3, 1031, MIOT_TYPE_FLOAT, MIOT_PROP_R,  4, &ptv,  0, 0, NULL, "tvoc" },
+        { 3, 1029, MIOT_TYPE_U16,   MIOT_PROP_R,  2, &pco2, 0, 8000, NULL, "co2" },
+        { 3, 1030, MIOT_TYPE_FLOAT, MIOT_PROP_R,  4, &phc,  0, 0, NULL, "hcho" },
+        { 4, 2,    MIOT_TYPE_U8,    MIOT_PROP_RW, 1, &plb,  0, 255, NULL, "lb" },
     };
     miot_port_t port = { .send_notify = mock_notify };
     miot_device_t dev;
     miot_device_init(&dev, &port);
-    miot_device_attach(&dev, props, 6, NULL, NULL, NULL);
+    miot_device_attach(&dev, props, 7, NULL, NULL, NULL);
     uint8_t keys[40];
     memset(keys, 0x77, sizeof(keys));
     miot_device_set_session_keys(&dev, keys);
@@ -266,8 +275,26 @@ static void test_mibeacon_and_spec(void)
     sv[3].siid = 3; sv[3].piid = 1031; sv[3].type = MIOT_TYPE_FLOAT; sv[3].val.f = ptv;
     sv[4].siid = 3; sv[4].piid = 1029; sv[4].type = MIOT_TYPE_U16;   sv[4].val.u16 = pco2;
     sv[5].siid = 3; sv[5].piid = 1030; sv[5].type = MIOT_TYPE_FLOAT; sv[5].val.f = phc;
-    g_notify_count = 0;
+    g_notify_count = 0; g_ag_len = 0;
     CHECK(miot_device_send_props_changed(&dev, sv, 6) >= 0 && g_notify_count > 0, "spec props_changed notify ok");
+
+    const uint8_t get_req[] = {
+        0x12, 0x20, 0x05, 0x00, MIOT_OP_GET, 4,
+        3, 0xE9, 0x03,  3, 0x04, 0x04,  3, 0x05, 0x04,  4, 0x02, 0x00
+    };
+    g_ag_len = 0;
+    miot_device_dispatch_plain(&dev, get_req, sizeof(get_req));
+    uint8_t dec[128] = { 0 };
+    CHECK(g_ag_len > 6 &&
+          miot_spec_frame_decrypt(keys, keys + 32, 1, g_ag_rx + 2, g_ag_len - 6, dec) == 0,
+          "spec GET reply decrypts");
+    CHECK(dec[4] == MIOT_OP_GET_REPLY && dec[5] == 4, "spec GET reply returns 4 items");
+    float got_t = 0.0f; memcpy(&got_t, dec + 13, 4);
+    uint16_t got_aqi = (uint16_t)(dec[24] | (dec[25] << 8));
+    uint16_t got_co2 = (uint16_t)(dec[33] | (dec[34] << 8));
+    uint8_t got_lb = dec[42];
+    CHECK(fabsf(got_t - 25.6f) < 0.01f && got_aqi == 42u && got_co2 == 520u && got_lb == 1u,
+          "spec handle_get reads float, u16(size=2), and u8(4.2) cleanly");
 }
 
 static void test_co2_cal_parser(void)
