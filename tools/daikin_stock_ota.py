@@ -12,12 +12,7 @@ import socket
 import struct
 import time
 
-SMART_VERSIONS = [
-    'SV.02.00.01.50', 'SV.02.00.01.98', 'SV.02.00.02.20',
-    'SV.02.00.02.50', 'SV.02.00.02.98', 'SV.02.00.03.50',
-    'SV.02.00.03.98', 'SV.02.00.05.50', 'SV.02.01.00.10',
-    'SV.03.00.00.01',
-]
+DEFAULT_SCAN_RANGE = ('SV.02.00.01.00', 'SV.02.00.09.99')
 
 
 def receive(sock, count):
@@ -105,8 +100,8 @@ def version_range(first, last):
     start, end = to_num(m1), to_num(m2)
     if start > end:
         raise ValueError('Use an ascending version range')
-    if end - start + 1 > 500:
-        raise ValueError('Version range exceeds 500 labels; use --smart-version instead')
+    if end - start + 1 > 10000:
+        raise ValueError('Version range exceeds 10000 labels')
     out = []
     for val in range(start, end + 1):
         v, d = divmod(val, 100)
@@ -208,17 +203,17 @@ def probe_attempt(host, port, bind_ip, version, keep_on_accept, initial_sock=Non
     raise last_err
 
 
-def probe_versions(host, versions, port=8555, bind_ip=None, image=None, wait_ota=0):
+def probe_versions(host, versions, port=8555, bind_ip=None, image=None, wait_ota=0, interval=0.2):
     pending_sock = wait_ota_port(host, port, bind_ip, wait_ota) if wait_ota > 0 else None
     mode = '自动探测并在收到 ToDo 后立即同连接刷写' if image is not None else '只握手，不发送固件；不会切换 Wi-Fi'
     print(f'大金原厂版本标签探测（{mode}）。', flush=True)
-    print(f'候选列表：{versions[0]} .. {versions[-1]}（共 {len(versions)} 个）；目标 {host}:{port}'
+    print(f'顺序范围：{versions[0]} .. {versions[-1]}（共 {len(versions)} 个，间隔 {interval}s）；目标 {host}:{port}'
           + (f' (源地址 {bind_ip})' if bind_ip else '') + '。', flush=True)
     rejected, accepted, failure, accepted_sock = None, None, None, None
     try:
         for index, version in enumerate(versions):
-            if index:
-                time.sleep(0.5)
+            if index and interval > 0:
+                time.sleep(interval)
             print(f'测试 {version} ...', flush=True)
             try:
                 sock_in, pending_sock = pending_sock, None
@@ -280,13 +275,17 @@ def main():
     parser.add_argument('--probe-versions', nargs=2, metavar=('FIRST', 'LAST'),
                         help='Probe an inclusive same-prefix range, handshake only; never uploads firmware')
     parser.add_argument('--auto-version', nargs=2, metavar=('FIRST', 'LAST'),
-                        help='Probe versions and upload immediately on the accepted ToDo socket')
+                        help='Probe versions sequentially and upload immediately on the accepted ToDo socket')
     parser.add_argument('--smart-version', action='store_true',
-                        help='Probe ascending milestone tags (covers 01.xx and 02.05+ units) and upload on ToDo')
+                        help='Alias: sequentially scan SV.02.00.01.00..SV.02.00.09.99 (00..99) and upload on ToDo')
+    parser.add_argument('--interval', type=float, default=0.2, metavar='SECONDS',
+                        help='Delay between sequential version probes (default: 0.2s)')
     parser.add_argument('--wait-ota', type=int, default=0, metavar='SECONDS',
                         help='Wait up to SECONDS for port 8555 to open while pressing RESET 3x')
     parser.add_argument('--check-only', action='store_true', help='Validate file without network access')
     args = parser.parse_args()
+    if args.interval < 0:
+        parser.error('--interval must be >= 0')
     if args.probe_versions:
         if args.image or args.sha256 or args.version or args.check_only or args.auto_version or args.smart_version:
             parser.error('--probe-versions cannot be combined with image, --sha256, --version, --auto-version, --smart-version or --check-only')
@@ -294,17 +293,20 @@ def main():
             versions = version_range(*args.probe_versions)
         except ValueError as error:
             parser.error(str(error))
-        probe_versions(args.host, versions, port=args.port, bind_ip=args.bind, wait_ota=args.wait_ota)
+        probe_versions(args.host, versions, port=args.port, bind_ip=args.bind,
+                       wait_ota=args.wait_ota, interval=args.interval)
         return
     if args.auto_version or args.smart_version:
         if not args.image or not args.sha256 or args.version or args.check_only or (args.auto_version and args.smart_version):
             parser.error('--auto-version / --smart-version requires image and --sha256, and is exclusive with --version / --check-only')
         try:
-            versions = SMART_VERSIONS if args.smart_version else version_range(*args.auto_version)
+            scan_bounds = DEFAULT_SCAN_RANGE if args.smart_version else args.auto_version
+            versions = version_range(*scan_bounds)
         except ValueError as error:
             parser.error(str(error))
         image = validate_image(parser, args.image, args.sha256)
-        probe_versions(args.host, versions, port=args.port, bind_ip=args.bind, image=image, wait_ota=args.wait_ota)
+        probe_versions(args.host, versions, port=args.port, bind_ip=args.bind,
+                       image=image, wait_ota=args.wait_ota, interval=args.interval)
         return
     if not args.image or not args.sha256:
         parser.error('Upload/check requires image and --sha256; use --probe-versions FIRST LAST for a handshake-only probe')

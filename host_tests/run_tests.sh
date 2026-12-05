@@ -53,6 +53,7 @@ spec = importlib.util.spec_from_file_location("ota_mod", ota_py)
 ota_mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(ota_mod)
 assert ota_mod.version_range("SV.02.00.01.99", "SV.02.00.02.02") == [
     "SV.02.00.01.99", "SV.02.00.02.00", "SV.02.00.02.01", "SV.02.00.02.02"]
+assert len(ota_mod.version_range("SV.02.00.01.00", "SV.02.00.09.99")) == 900
 
 def run_ota_mock(seq, delay_listen=0.0):
     received = bytearray()
@@ -94,17 +95,18 @@ def run_ota_mock(seq, delay_listen=0.0):
     th = threading.Thread(target=srv_fn, daemon=True); th.start()
     return port, th, received
 
-p1, th1, rec1 = run_ota_mock([(b"SV.02.00.01.99", "rst"), (b"SV.02.00.02.00", "eof"), (b"SV.02.00.02.01", "todo")])
+p1, th1, rec1 = run_ota_mock([(b"SV.02.00.01.99", "rst"), (b"SV.02.00.02.00", "eof"), (b"SV.02.00.02.01", "todo")], delay_listen=1.2)
 r4 = subprocess.run([sys.executable, ota_py, str(vp), "--host", "127.0.0.1", "--port", str(p1),
-                     "--bind", "127.0.0.1", "--sha256", vsha, "--auto-version", "SV.02.00.01.99", "SV.02.00.02.02"],
+                     "--bind", "127.0.0.1", "--wait-ota", "10", "--interval", "0", "--sha256", vsha,
+                     "--auto-version", "SV.02.00.01.99", "SV.02.00.02.02"],
                     capture_output=True, text=True)
 th1.join(timeout=15); assert r4.returncode == 0 and rec1 == valid, f"r4 err:\n{r4.stdout}\n{r4.stderr}"
 
-p2, th2, rec2 = run_ota_mock([(b"SV.02.00.01.50", "eof"), (b"SV.02.00.01.98", "rst"), (b"SV.02.00.02.20", "todo")], delay_listen=1.2)
+p2, th2, rec2 = run_ota_mock([(b"SV.02.00.01.00", "eof"), (b"SV.02.00.01.01", "rst"), (b"SV.02.00.01.02", "todo")])
 r5 = subprocess.run([sys.executable, ota_py, str(vp), "--host", "127.0.0.1", "--port", str(p2),
-                     "--wait-ota", "10", "--sha256", vsha, "--smart-version"], capture_output=True, text=True)
+                     "--interval", "0", "--sha256", vsha, "--smart-version"], capture_output=True, text=True)
 th2.join(timeout=15); assert r5.returncode == 0 and rec2 == valid, f"r5 err:\n{r5.stdout}\n{r5.stderr}"
-print("PASS: daikin_stock_ota.py cross-octet, --wait-ota & --smart-version tests passed.")
+print("PASS: daikin_stock_ota.py 00..99 scan, --wait-ota & --smart-version alias passed.")
 PY
 
 echo "ALL HOST TESTS PASSED."

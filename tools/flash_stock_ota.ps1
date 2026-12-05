@@ -2,7 +2,9 @@
 param(
     [string]$BinPath = "",
     [string]$Version = "",
-    [string]$HostIp = "192.168.4.1"
+    [string]$HostIp = "192.168.4.1",
+    [string]$StartVersion = "SV.02.00.01.00",
+    [string]$EndVersion = "SV.02.00.09.99"
 )
 $ErrorActionPreference = "Stop"
 $env:PYTHONIOENCODING = "utf-8"
@@ -37,12 +39,13 @@ Write-Host "1) 离线预检固件: $BinPath" -ForegroundColor Cyan
 & $py @pyArgs $OtaPy $BinPath --sha256 $sha --check-only
 if ($LASTEXITCODE -ne 0) { throw "固件校验失败，请确认使用的是应用镜像而非 factory.bin" }
 
-Write-Host "`n2) 请按以下实测步骤进入大金原厂 OTA 模式：" -ForegroundColor Yellow
-Write-Host "   a. 通电等 15 秒；注意：未刷机前 daikin!xxxxxxxx 热点随时可见，看到热点不代表已进 OTA。"
+Write-Host "`n2) 请按以下实测细节进入大金原厂 OTA 模式（严格核对背面型号确认为 BRY88AB151K）：" -ForegroundColor Yellow
+Write-Host "   a. 若前面多次失败过：请先拔电 5 秒 -> 重插通电等 20 秒（连续误按短按 <2s 会锁死 OTA 触发，必须断电复位）。"
 Write-Host "   b. 先在 Windows 连上热点 daikin!xxxxxxxx（密码 12345678），并临时取消家里 Wi-Fi 自动连接。"
-Write-Host "   c. 建议用手机打开秒表操作背面 RESET 孔（设备无灯/声音反馈，按 2~5 秒、松开 <2 秒，共 3 次）："
-Write-Host "      参考节奏：0~3s 按住 -> 3~4s 松开 -> 4~7s 按住 -> 7~8s 松开 -> 8~11s 按住 -> 松开。"
-Write-Host "   d. 进入 OTA 后切勿断电！你可先按 Enter 启动 180 秒端口监听，再按秒表执行 3 次按压。"
+Write-Host "   c. 用手机打开秒表，卡针垂直抵住背面 RESET 按键（松手时不要拔出针，避免微动弹跳断触；有效窗口 2.00~4.99s、间隔 <1.99s）："
+Write-Host "      推荐节奏：0~3.5s 按住 -> 3.5~4.3s 松开 -> 4.3~7.8s 按住 -> 7.8~8.6s 松开 -> 8.6~12s 按住 -> 松开。"
+Write-Host "   d. 真正进 OTA 的唯一标志：第 3 次松开后原厂会停掉 Wi-Fi 擦除备用槽，导致 daikin! 热点短时断开 5~12 秒再重出！"
+Write-Host "      若观察到热点重连，确认 Windows 仍连着 daikin!xxxxxxxx 且勿拔电（若出现自动重启，代表刚清除了旧配网，重通电等 20s 再按一次即可）。"
 Read-Host "`n确认电脑已连上 daikin! 热点后，按 Enter 开始监听 8555 并刷机"
 
 Write-Host "`n3) 本机网络诊断与源地址绑定检查..." -ForegroundColor Cyan
@@ -88,8 +91,8 @@ if ($Version) {
     Write-Host "`n4) 监听 $HostIp`:8555 就绪后使用版本标签 $Version 上传固件 (期间切勿断电)..." -ForegroundColor Cyan
     $otaArgs += @("--version", $Version)
 } else {
-    Write-Host "`n4) 监听 $HostIp`:8555 就绪后自动探测版本（兼容 01.xx / 02.06+）并同连接刷写 (切勿断电)..." -ForegroundColor Cyan
-    $otaArgs += @("--smart-version")
+    Write-Host "`n4) 监听 $HostIp`:8555 就绪后从 $StartVersion 起按 00~99 逐段顺序扫描到 $EndVersion，收到 ToDo 即同连接刷写 (切勿断电)..." -ForegroundColor Cyan
+    $otaArgs += @("--auto-version", $StartVersion, $EndVersion)
 }
 
 $oldEAP = $ErrorActionPreference
