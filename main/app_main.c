@@ -296,11 +296,11 @@ static void adv_start(void)
     memset(&p, 0, sizeof(p));
     p.conn_mode = BLE_GAP_CONN_MODE_UND;
     p.disc_mode = BLE_GAP_DISC_MODE_GEN;
-    if (win_active()) {
+    if (win_active() || s_sched.ev_left > 0) {
         p.itvl_min = 48; p.itvl_max = 80;
     } else {
-        p.itvl_min = s_auth.bound ? 800 : 160;
-        p.itvl_max = s_auth.bound ? 800 : 320;
+        p.itvl_min = s_auth.bound ? 400 : 160;
+        p.itvl_max = s_auth.bound ? 400 : 320;
     }
     ble_gap_adv_start(BLE_OWN_ADDR_PUBLIC, NULL, BLE_HS_FOREVER, &p, gap_event_cb, NULL);
 }
@@ -509,18 +509,29 @@ void app_main(void)
     for (int i = 0; i < 6; i++) s_mac_air[i] = s_bt_mac[5 - i];
 
     daikin_sensors_init(&s_cfg);
+    if (daikin_button_read_pressed()) {
+        for (int i = 0; i < 60 && daikin_button_read_pressed(); i++) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+        if (daikin_button_read_pressed()) {
+            ESP_LOGW(TAG, "开机按住 RESET 3 秒 -> 启动急救 Wi-Fi 维护门户");
+            s_portal_req = true;
+        }
+    }
+
+    uint32_t t_boot = now_ms();
+    s_wake_until = t_boot + WAKE_WINDOW_MS;
     miot_port_esp32_crypto_init();
     init_ble_stack();
 
-    uint32_t t_boot = now_ms();
     airm_sched_init(&s_sched, t_boot);
-    airm_btn_init(&s_btn);
+    airm_btn_init_state(&s_btn, daikin_button_read_pressed());
     xTaskCreate(cli_task, "cli", 3072, NULL, 3, NULL);
 
     uint32_t last_sens = t_boot, last_gatt = t_boot;
     uint32_t next_login_push = 0;
     int login_pushes_left = 0;
-    bool win_was = false;
+    bool win_was = true;
 
     for (;;) {
         uint32_t t = now_ms();

@@ -191,6 +191,14 @@ static void test_button_fsm(void)
     t += 10000;
     CHECK(airm_btn_hold_stage(&b, t) == 2u, "10s hold stage 2");
     CHECK(airm_btn_tick(&b, t, true) == AIRM_BTN_HOLD_10S, "10s hold -> full erase");
+
+    airm_btn_init_state(&b, true);
+    t += 100; CHECK(airm_btn_tick(&b, t, true) == AIRM_BTN_NONE, "boot hold ignored");
+    t += 12000;
+    CHECK(airm_btn_tick(&b, t, true) == AIRM_BTN_NONE, "boot hold 12s never wipes NVS");
+    CHECK(airm_btn_hold_stage(&b, t) == 0u, "boot hold stage stays 0");
+    t += 100; CHECK(airm_btn_tick(&b, t, false) == AIRM_BTN_NONE, "boot release no spurious click");
+    CHECK(sim_clicks(&b, &t, 1) == AIRM_BTN_CLICK_1, "normal click works after boot release");
 }
 
 static void test_mibeacon_and_spec(void)

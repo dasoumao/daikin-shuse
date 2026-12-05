@@ -79,7 +79,6 @@ static SemaphoreHandle_t s_data_lock;
 static SemaphoreHandle_t s_cm_lock;
 static daikin_user_cfg_t s_cfg;
 static daikin_readings_t s_readings;
-static int s_btn_idle = 1;
 
 static bool s_sgp_ready;
 static int64_t s_sgp_init_us;
@@ -554,13 +553,12 @@ void daikin_sensors_init(const daikin_user_cfg_t *cfg)
     gpio_config_t btn_io = {
         .pin_bit_mask = (1ULL << PIN_BTN),
         .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_up_en = (PIN_BTN < 34) ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
     };
     gpio_config(&btn_io);
     vTaskDelay(pdMS_TO_TICKS(50));
-    s_btn_idle = gpio_get_level(PIN_BTN);
-    ESP_LOGI(TAG, "RESET button GPIO%d idle=%d", PIN_BTN, s_btn_idle);
+    ESP_LOGI(TAG, "RESET button GPIO%d active-low (level=%d)", PIN_BTN, gpio_get_level(PIN_BTN));
 
     init_uart_port(CM_UART, PIN_CM_TX, PIN_CM_RX);
     if (PIN_ZE_TX >= 0 && PIN_ZE_RX >= 0) {
@@ -679,7 +677,7 @@ void daikin_sensors_update_leds(const daikin_readings_t *r, bool led_enable,
 
 bool daikin_button_read_pressed(void)
 {
-    return gpio_get_level(PIN_BTN) != s_btn_idle;
+    return gpio_get_level(PIN_BTN) == 0;
 }
 
 void daikin_sensors_flash_cal_result(bool ok)

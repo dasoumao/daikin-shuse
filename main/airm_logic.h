@@ -68,6 +68,7 @@ typedef struct {
 typedef struct {
     bool     pressed;
     bool     hold10_emitted;
+    bool     boot_ignore_release;
     uint32_t press_start_ms;
     uint32_t last_release_ms;
     uint8_t  click_count;
@@ -115,6 +116,7 @@ bool airm_sched_next(airm_sched_t *s, uint32_t now_ms, bool connected,
 
 /* RESET 多击与长按手势状态机 */
 void airm_btn_init(airm_btn_t *b);
+void airm_btn_init_state(airm_btn_t *b, bool pressed_at_boot);
 airm_btn_event_t airm_btn_tick(airm_btn_t *b, uint32_t now_ms, bool is_pressed);
 uint8_t airm_btn_hold_stage(const airm_btn_t *b, uint32_t now_ms);
 

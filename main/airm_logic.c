@@ -283,13 +283,23 @@ bool airm_sched_next(airm_sched_t *s, uint32_t now_ms, bool connected,
     }
     return false;
 }
-void airm_btn_init(airm_btn_t *b)
+void airm_btn_init_state(airm_btn_t *b, bool pressed_at_boot)
 {
     memset(b, 0, sizeof(*b));
+    b->boot_ignore_release = pressed_at_boot;
+}
+
+void airm_btn_init(airm_btn_t *b)
+{
+    airm_btn_init_state(b, false);
 }
 
 airm_btn_event_t airm_btn_tick(airm_btn_t *b, uint32_t now_ms, bool is_pressed)
 {
+    if (b->boot_ignore_release) {
+        if (!is_pressed) b->boot_ignore_release = false;
+        return AIRM_BTN_NONE;
+    }
     if (!b->pressed && is_pressed) {
         b->pressed = true;
         b->hold10_emitted = false;
