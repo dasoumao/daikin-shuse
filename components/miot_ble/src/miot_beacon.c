@@ -194,7 +194,7 @@ int miot_beacon_frame_v5_nomac(const miot_beacon_cfg_t *cfg, uint32_t frame_cnt,
     out[n++] = nonce[8];
 
     uint8_t aad = 0x11;
-    uint8_t tmp[7 + 4];
+    uint8_t tmp[9 + 4];
     if (miot_ccm_encrypt(cfg->beacon_key, nonce, &aad, 1,
                          objs, objs_len, tmp) != 0)
         return -1;

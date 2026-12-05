@@ -285,6 +285,23 @@ static void test_co2_cal_parser(void)
     CHECK(!airm_parse_co2_cal_ppm("-400", &ppm), "reject negative");
 }
 
+static void test_did_display(void)
+{
+    char out[48];
+    uint8_t z[20] = { 0 };
+    airm_format_did_display(z, out, sizeof(out));
+    CHECK(strstr(out, "00000000") != NULL, "all-zero did warns corrupt bind");
+
+    uint8_t blt[20] = { 0 };
+    memcpy(blt + 1, "blt.3.1qtul47fk4o00", 19);
+    airm_format_did_display(blt, out, sizeof(out));
+    CHECK(strcmp(out, "blt.3.1qtul47fk4o00") == 0, "blt did trims leading/trailing zero");
+
+    uint8_t bin[20] = { 0xAB, 0xCD, 0x01, 0xEF };
+    airm_format_did_display(bin, out, sizeof(out));
+    CHECK(strcmp(out, "ABCD01EF") == 0, "binary did formats uppercase hex");
+}
+
 int main(void)
 {
     test_mac_derivation();
@@ -293,6 +310,7 @@ int main(void)
     test_scheduler();
     test_button_fsm();
     test_co2_cal_parser();
+    test_did_display();
     test_mibeacon_and_spec();
     printf("Executed %d assertions, failures=%d\n", g_tests, g_fail);
     return g_fail == 0 ? 0 : 1;

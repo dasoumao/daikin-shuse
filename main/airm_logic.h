@@ -104,6 +104,9 @@ uint16_t airm_pm25_to_iaqi(uint16_t pm25);
 /* 校验并解析手动 CO2 校准浓度（400~1500 ppm 纯整数字符串） */
 bool airm_parse_co2_cal_ppm(const char *s, uint16_t *out_ppm);
 
+/* 将 20 字节 MIoT did 格式化为可读字符串（blt.xxx 或全零异常提示） */
+void airm_format_did_display(const uint8_t did[20], char *out, size_t cap);
+
 /* 6 槽位 MiBeacon 广播调度器（防饥饿顺序 2 轮气体突发 + 45s 穿插 + 180s 冷却） */
 void airm_sched_init(airm_sched_t *s, uint32_t now_ms);
 void airm_sched_update_values(airm_sched_t *s, uint32_t now_ms,

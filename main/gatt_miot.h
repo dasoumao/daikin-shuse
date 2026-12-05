@@ -13,9 +13,12 @@ extern "C" {
 
 void gatt_miot_register_svcs(void);
 void gatt_miot_bind(miot_auth_t *auth, miot_device_t *dev);
+void gatt_miot_set_pid(uint16_t pid);
 void gatt_miot_on_connect(uint16_t conn_handle, uint16_t mtu);
 void gatt_miot_on_disconnect(void);
 void gatt_miot_on_mtu(uint16_t mtu);
+void gatt_miot_on_subscribe(uint16_t attr_handle, int notify);
+void gatt_miot_dump_handles(void);
 int  gatt_miot_is_connected(void);
 
 int gatt_miot_notify_spec(void *user, const uint8_t *d, size_t len);

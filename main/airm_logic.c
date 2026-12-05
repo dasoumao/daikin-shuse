@@ -1,6 +1,7 @@
 #include "airm_logic.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -363,4 +364,39 @@ bool airm_parse_co2_cal_ppm(const char *s, uint16_t *out_ppm)
     if (*s != '\0' || val < DAIKIN_CO2_CAL_MIN_PPM) return false;
     *out_ppm = (uint16_t)val;
     return true;
+}
+
+void airm_format_did_display(const uint8_t did[20], char *out, size_t cap)
+{
+    if (!out || cap == 0u) return;
+    if (!did) {
+        snprintf(out, cap, "none");
+        return;
+    }
+    size_t start = 0u, end = 20u;
+    while (start < end && did[start] == 0x00u) start++;
+    while (end > start && did[end - 1u] == 0x00u) end--;
+    size_t n = end - start;
+    if (n == 0u) {
+        snprintf(out, cap, "00000000(异常需重绑)");
+        return;
+    }
+    bool ascii = true;
+    for (size_t i = start; i < end; i++) {
+        if (did[i] < 0x20u || did[i] > 0x7Eu || did[i] == '"' || did[i] == '\\') {
+            ascii = false;
+            break;
+        }
+    }
+    if (ascii) {
+        size_t copy = n < (cap - 1u) ? n : (cap - 1u);
+        memcpy(out, did + start, copy);
+        out[copy] = '\0';
+        return;
+    }
+    size_t pos = 0u;
+    for (size_t i = start; i < end && pos + 2u < cap; i++) {
+        pos += (size_t)snprintf(out + pos, cap - pos, "%02X", did[i]);
+    }
+    out[pos] = '\0';
 }

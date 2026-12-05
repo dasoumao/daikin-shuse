@@ -88,6 +88,7 @@ static const char INDEX_HTML[] =
 "#msg{font-size:13px;color:#0969da;margin-top:8px;min-height:18px}"
 "</style></head><body>"
 "<div class='c'><h2>大金 BRY88 空气检测仪（树色 0x6651）</h2>"
+"<div style='font-size:12px;color:#cf222e;margin-bottom:6px'>提示: 维护热点开启期间蓝牙已暂停，改完请点「重启回BLE模式」恢复米家连接</div>"
 "<div id='meta' style='font-size:12px;color:#57606a;margin-bottom:8px'>读取中...</div>"
 "<div class='g' id='vals'></div></div>"
 "<div class='c'><h3>校准与上报参数</h3><form id='cf'>"
@@ -113,7 +114,7 @@ static const char INDEX_HTML[] =
 "const $=id=>document.getElementById(id);"
 "let loaded=false;"
 "async function load(){try{const r=await(await fetch('/api/status')).json();"
-"$('meta').textContent=`MAC: ${r.mac} | 米家: ${r.bound?'已绑定('+r.did+')':'未绑定'} | PM: ${r.pm_type} | SGP: ${r.sgp_hours}h${r.sgp_base?'(有基线)':''} | 运行: ${r.uptime}s`;"
+"$('meta').textContent=`固件: v${r.fw} | MAC: ${r.mac} | 米家: ${r.bound?'已绑定('+r.did+')':'未绑定'} | PM: ${r.pm_type} | SGP: ${r.sgp_hours}h${r.sgp_base?'(有基线)':''} | 运行: ${r.uptime}s`;"
 "$('vals').innerHTML=`"
 "<div class='m'>温度<b>${r.temp.toFixed(1)} ℃</b></div>"
 "<div class='m'>湿度<b>${r.hum.toFixed(1)} %</b></div>"
@@ -154,14 +155,15 @@ static esp_err_t h_status(httpd_req_t *req)
     daikin_sensors_get_readings(&r);
     const char *pm_s = (r.pm_type == AIRM_PM_2105) ? "PM2105" :
                        (r.pm_type == AIRM_PM_2005) ? "PM2005" : "未检出";
-    char buf[512];
+    char buf[576];
     snprintf(buf, sizeof(buf),
-        "{\"mac\":\"%02X:%02X:%02X:%02X:%02X:%02X\",\"bound\":%s,\"did\":\"%s\","
+        "{\"fw\":\"%s\",\"mac\":\"%02X:%02X:%02X:%02X:%02X:%02X\",\"bound\":%s,\"did\":\"%s\","
         "\"pm_type\":\"%s\",\"uptime\":%lu,\"sgp_hours\":%lu,\"sgp_base\":%s,"
         "\"temp\":%.1f,\"hum\":%.1f,\"pm25\":%u,\"aqi\":%u,\"co2\":%u,\"co2_warm\":%s,"
         "\"tvoc\":%.3f,\"tvoc_ppb\":%u,\"tvoc_warm\":%s,\"hcho\":%.3f,\"hcho_det\":%s,"
         "\"cfg\":{\"temp_off\":%d,\"hum_off\":%d,\"tvoc_scale\":%u,\"co2_cal\":%u,"
         "\"aqi_mode\":%u,\"hcho_mode\":%u,\"led\":%u}}",
+        AIRM_FW_VERSION,
         s_bt_mac[0], s_bt_mac[1], s_bt_mac[2], s_bt_mac[3], s_bt_mac[4], s_bt_mac[5],
         s_bound ? "true" : "false", s_did_hex, pm_s,
         (unsigned long)r.uptime_sec, (unsigned long)r.sgp_hours,

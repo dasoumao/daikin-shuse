@@ -319,6 +319,7 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
     case BLE_GAP_EVENT_CONNECT:
         if (event->connect.status == 0) {
             gatt_miot_on_connect(event->connect.conn_handle, BLE_ATT_MTU_DFLT);
+            ble_svc_gatt_changed(0x0001u, 0xFFFFu);
             ble_gap_adv_stop();
         } else {
             adv_start();
@@ -338,6 +339,12 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
     case BLE_GAP_EVENT_MTU:
         gatt_miot_on_mtu(event->mtu.value);
         return 0;
+    case BLE_GAP_EVENT_SUBSCRIBE:
+        ESP_LOGI(TAG, "App 订阅 attr=%u notify=%d",
+                 event->subscribe.attr_handle, event->subscribe.cur_notify);
+        gatt_miot_on_subscribe(event->subscribe.attr_handle,
+                               event->subscribe.cur_notify);
+        return 0;
     case BLE_GAP_EVENT_ADV_COMPLETE:
         adv_start();
         return 0;
@@ -351,12 +358,17 @@ static void on_sync(void)
     uint8_t addr[6];
     if (ble_hs_util_ensure_addr(0) == 0 &&
         ble_hs_id_copy_addr(BLE_ADDR_PUBLIC, addr, NULL) == 0) {
+        memcpy(s_mac_air, addr, 6);
+        for (int i = 0; i < 6; i++) s_bt_mac[i] = addr[5 - i];
+    } else {
         esp_read_mac(s_bt_mac, ESP_MAC_BT);
         for (int i = 0; i < 6; i++) s_mac_air[i] = s_bt_mac[5 - i];
     }
-    ESP_LOGI(TAG, "树色 BLE 就绪 MAC=%02X:%02X:%02X:%02X:%02X:%02X %s",
+    ESP_LOGI(TAG, "树色 v%s BLE 就绪 MAC=%02X:%02X:%02X:%02X:%02X:%02X %s",
+             AIRM_FW_VERSION,
              s_bt_mac[0], s_bt_mac[1], s_bt_mac[2], s_bt_mac[3], s_bt_mac[4], s_bt_mac[5],
              s_auth.bound ? "已绑定" : "未绑定(可添加)");
+    gatt_miot_dump_handles();
     build_frame(AIRM_SLOT_TEMP);
     adv_start();
     s_was_bound = s_auth.bound;
@@ -465,6 +477,7 @@ static void init_ble_stack(void)
     ble_svc_gap_init();
     ble_svc_gatt_init();
     ble_svc_gap_device_name_set(AIRM_BLE_NAME);
+    gatt_miot_set_pid(AIRM_PID);
     gatt_miot_register_svcs();
     gatt_miot_bind(&s_auth, &s_dev);
     ble_att_set_preferred_mtu(247);
@@ -528,7 +541,7 @@ void app_main(void)
     airm_btn_init_state(&s_btn, daikin_button_read_pressed());
     xTaskCreate(cli_task, "cli", 3072, NULL, 3, NULL);
 
-    uint32_t last_sens = t_boot, last_gatt = t_boot;
+    uint32_t last_sens = t_boot, last_gatt = t_boot, last_adv_wd = t_boot;
     uint32_t next_login_push = 0;
     int login_pushes_left = 0;
     bool win_was = true;
@@ -545,12 +558,11 @@ void app_main(void)
 
         if (s_portal_req && !maint_portal_is_active()) {
             s_portal_req = false;
-            char did_hex[16] = "none";
+            char did_disp[32] = "none";
             if (s_auth.bound) {
-                snprintf(did_hex, sizeof(did_hex), "%02X%02X%02X%02X",
-                         s_auth.id.did[0], s_auth.id.did[1], s_auth.id.did[2], s_auth.id.did[3]);
+                airm_format_did_display(s_auth.id.did, did_disp, sizeof(did_disp));
             }
-            maint_portal_start(&s_cfg, s_bt_mac, s_auth.bound, did_hex);
+            maint_portal_start(&s_cfg, s_bt_mac, s_auth.bound, did_disp);
         }
 
         if (!maint_portal_is_active()) {
@@ -591,6 +603,12 @@ void app_main(void)
                 (void)is_ev;
                 fcnt_advance();
                 if (build_frame(slot) >= 0) adv_refresh();
+            }
+            if ((uint32_t)(t - last_adv_wd) >= 2000u) {
+                last_adv_wd = t;
+                if (!gatt_miot_is_connected() && !ble_gap_adv_active()) {
+                    adv_start();
+                }
             }
         }
         vTaskDelay(pdMS_TO_TICKS(50));

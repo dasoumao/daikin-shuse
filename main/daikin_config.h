@@ -12,7 +12,8 @@ extern "C" {
 #define DAIKIN_MODEL_AA         0
 #endif
 
-/* 树色空气检测仪（BLE）shuse.airm.ss006 官方 MIoT PID 与广播名 */
+/* 树色空气检测仪（BLE）shuse.airm.ss006 官方 MIoT PID、广播名与固件版本 */
+#define AIRM_FW_VERSION         "1.2.0"
 #define AIRM_PID                0x6651
 #define AIRM_BLE_NAME           "SS006"
 
