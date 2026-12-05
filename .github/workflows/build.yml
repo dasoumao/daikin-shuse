@@ -5,6 +5,9 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-esp32:
     runs-on: ubuntu-latest
@@ -35,7 +38,11 @@ jobs:
       - name: Verify image header, size <= 1.5 MiB, and stock OTA compatibility
         run: |
           python3 - << 'PY'
-          import hashlib, pathlib, shutil, struct, subprocess, sys
+          import hashlib, pathlib, re, shutil, struct, subprocess, sys
+          cfg = pathlib.Path("main/daikin_config.h").read_text(encoding="utf-8")
+          m = re.search(r'#define\s+AIRM_FW_VERSION\s+"([^"]+)"', cfg)
+          assert m, "AIRM_FW_VERSION not found in main/daikin_config.h"
+          ver = m.group(1)
           bin_path = pathlib.Path("build/daikin_airm_ss006.bin")
           data = bin_path.read_bytes()
           assert len(data) <= 1572864, f"Too large: {len(data)}"
@@ -46,9 +53,12 @@ jobs:
           subprocess.run([sys.executable, "tools/daikin_stock_ota.py", str(bin_path), "--sha256", sha, "--check-only"], check=True)
           dist = pathlib.Path("dist")
           dist.mkdir(exist_ok=True)
+          ver_name = f"daikin_airm_ss006_v{ver}.bin"
           shutil.copy2(bin_path, dist / "daikin_airm_ss006.bin")
-          (dist / "SHA256SUMS").write_text(f"{sha}  daikin_airm_ss006.bin\n")
-          print(f"OK: {len(data)} bytes, SHA256={sha}")
+          shutil.copy2(bin_path, dist / ver_name)
+          (dist / "VERSION").write_text(f"{ver}\n")
+          (dist / "SHA256SUMS").write_text(f"{sha}  daikin_airm_ss006.bin\n{sha}  {ver_name}\n")
+          print(f"OK: v{ver}, {len(data)} bytes, SHA256={sha}")
           PY
 
       - name: Upload firmware artifact
@@ -56,3 +66,48 @@ jobs:
         with:
           name: daikin-airm-ss006-esp32
           path: dist/
+
+  publish-release:
+    needs: build-esp32
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - name: Download firmware artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: daikin-airm-ss006-esp32
+          path: dist
+
+      - name: Prepare release metadata
+        id: meta
+        run: |
+          python3 - << 'PY'
+          import os, pathlib
+          ver = pathlib.Path("dist/VERSION").read_text(encoding="utf-8").strip()
+          sha_text = pathlib.Path("dist/SHA256SUMS").read_text(encoding="utf-8").strip()
+          commit_sha = os.environ.get("GITHUB_SHA", "")
+          out_path = pathlib.Path(os.environ["GITHUB_OUTPUT"])
+          with out_path.open("a", encoding="utf-8") as f:
+              f.write(f"tag=v{ver}\n")
+          notes = (
+              f"## 树色空气检测仪 BLE 固件 v{ver} (`shuse.airm.ss006`, PID `0x6651`)\n\n"
+              f"- 提交: `{commit_sha}`\n"
+              f"- 升级方式: 连接设备热点后打开 `http://192.168.4.1/`，在页面上传 `daikin_airm_ss006_v{ver}.bin`"
+              f"（或 `daikin_airm_ss006.bin`），自动重启后确认页面显示 `固件: v{ver}`。\n\n"
+              f"### SHA256SUMS\n```\n{sha_text}\n```\n"
+          )
+          pathlib.Path("release_notes.md").write_text(notes, encoding="utf-8")
+          PY
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Daikin SS006 Firmware ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          body_path: release_notes.md
+          make_latest: true
+          files: |
+            dist/daikin_airm_ss006.bin
+            dist/daikin_airm_ss006_v*.bin
+            dist/SHA256SUMS
