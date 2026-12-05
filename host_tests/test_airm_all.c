@@ -382,8 +382,45 @@ static void test_auth_reg_variants(void)
           "180B cert variant completes registration with 0x11");
 }
 
+static void test_aes_ccm_vectors(void)
+{
+    CHECK(miot_aes128_ccm_selftest() == 0, "AES-128-CCM-4 selftest passes");
+    static const uint8_t key[16] = { 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 };
+    static const uint8_t nonce[12] = { 0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,0x1a,0x1b };
+    static const uint8_t aad_b[1] = { 0x11 };
+    static const uint8_t pt_b[7] = { 0x01,0x4c,0x04,0xcd,0xcc,0xdc,0x41 };
+    static const uint8_t exp_ct_b[7] = { 0x22,0xf9,0xbd,0x6d,0x8e,0x28,0x6c };
+    static const uint8_t exp_tg_b[4] = { 0x23,0x2b,0x39,0x82 };
+    uint8_t ct[92], dec[92], tag[4];
+    CHECK(miot_aes128_ccm_4(1, key, nonce, aad_b, 1, pt_b, 7, ct, tag) == 0 &&
+          memcmp(ct, exp_ct_b, 7) == 0 && memcmp(tag, exp_tg_b, 4) == 0,
+          "MiBeacon aad=1B CCM vector matches RFC3610");
+    CHECK(miot_aes128_ccm_4(0, key, nonce, aad_b, 1, ct, 7, dec, tag) == 0 &&
+          memcmp(dec, pt_b, 7) == 0, "MiBeacon CCM decrypt round-trip");
+
+    static const uint8_t pt_s[5] = { 0x05,0x20,0x01,0x00,0x02 };
+    static const uint8_t exp_ct_s[5] = { 0x26,0x95,0xb8,0xa0,0x40 };
+    static const uint8_t exp_tg_s[4] = { 0x2f,0x06,0xfb,0x75 };
+    CHECK(miot_aes128_ccm_4(1, key, nonce, NULL, 0, pt_s, 5, ct, tag) == 0 &&
+          memcmp(ct, exp_ct_s, 5) == 0 && memcmp(tag, exp_tg_s, 4) == 0,
+          "Spec aad=0B CCM vector matches RFC3610");
+    ct[0] ^= 0x80u;
+    CHECK(miot_aes128_ccm_4(0, key, nonce, NULL, 0, ct, 5, dec, tag) != 0,
+          "Spec CCM rejects tampered ciphertext");
+
+    uint8_t devid_pt[88], devid_dec[88], bad_key[16];
+    for (size_t i = 0; i < 88; i++) devid_pt[i] = (uint8_t)(i * 3u + 1u);
+    CHECK(miot_aes128_ccm_4(1, key, nonce, (const uint8_t *)"devID", 5, devid_pt, 88, ct, tag) == 0 &&
+          miot_aes128_ccm_4(0, key, nonce, (const uint8_t *)"devID", 5, ct, 88, devid_dec, tag) == 0 &&
+          memcmp(devid_pt, devid_dec, 88) == 0, "88B devID CCM round-trip ok");
+    memcpy(bad_key, key, 16); bad_key[0] ^= 1u;
+    CHECK(miot_aes128_ccm_4(0, bad_key, nonce, (const uint8_t *)"devID", 5, ct, 88, devid_dec, tag) != 0,
+          "88B devID CCM rejects wrong key");
+}
+
 int main(void)
 {
+    test_aes_ccm_vectors();
     test_mac_derivation();
     test_gas_and_math();
     test_pm_and_iaqi();

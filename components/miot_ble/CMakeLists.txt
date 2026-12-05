@@ -1,5 +1,6 @@
 idf_component_register(
     SRCS "src/miot_beacon.c"
+         "src/miot_ccm_soft.c"
          "src/miot_crypto.c"
          "src/miot_auth.c"
          "src/miot_device.c"
@@ -10,5 +11,5 @@ idf_component_register(
          "port/esp32/miot_port_esp32.c"
     INCLUDE_DIRS "include"
     REQUIRES mbedtls
-    PRIV_REQUIRES esp_hw_support esp_system
+    PRIV_REQUIRES esp_hw_support esp_system log
 )

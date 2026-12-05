@@ -3,6 +3,7 @@
  * @brief ESP32 (PSA Crypto / ESP-IDF v6.0+) 加密后端实现
  */
 #include "miot_ble/miot_crypto.h"
+#include "esp_log.h"
 #include "psa/crypto.h"
 #include <string.h>
 
@@ -57,46 +58,7 @@ static int esp_aes_ccm(void *ctx, int enc, const uint8_t key[16], const uint8_t 
                        const uint8_t *in, size_t len, uint8_t *out, uint8_t tag[4])
 {
     (void)ctx;
-    if (ensure_psa() != 0 || len > 544) return -1;
-    static const uint8_t zero = 0;
-    const psa_algorithm_t alg = PSA_ALG_AEAD_WITH_SHORTENED_TAG(PSA_ALG_CCM, 4);
-
-    psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
-    psa_set_key_type(&attr, PSA_KEY_TYPE_AES);
-    psa_set_key_bits(&attr, 128);
-    psa_set_key_usage_flags(&attr, enc ? PSA_KEY_USAGE_ENCRYPT : PSA_KEY_USAGE_DECRYPT);
-    psa_set_key_algorithm(&attr, alg);
-
-    mbedtls_svc_key_id_t kid = MBEDTLS_SVC_KEY_ID_INIT;
-    if (psa_import_key(&attr, key, 16, &kid) != PSA_SUCCESS) {
-        psa_reset_key_attributes(&attr);
-        return -1;
-    }
-    psa_reset_key_attributes(&attr);
-
-    uint8_t tmp[544 + 4];
-    uint8_t dummy = 0;
-    size_t olen = 0;
-    psa_status_t st;
-    if (enc) {
-        st = psa_aead_encrypt(kid, alg, nonce, 12,
-                              aad ? aad : &zero, aad_len,
-                              in ? in : &zero, len,
-                              tmp, len + 4, &olen);
-        if (st == PSA_SUCCESS && olen == len + 4) {
-            if (len > 0) memcpy(out, tmp, len);
-            memcpy(tag, tmp + len, 4);
-        }
-    } else {
-        if (len > 0) memcpy(tmp, in, len);
-        memcpy(tmp + len, tag, 4);
-        st = psa_aead_decrypt(kid, alg, nonce, 12,
-                              aad ? aad : &zero, aad_len,
-                              tmp, len + 4,
-                              out ? out : &dummy, len, &olen);
-    }
-    psa_destroy_key(kid);
-    return (st == PSA_SUCCESS && olen == len) ? 0 : -1;
+    return miot_aes128_ccm_4(enc, key, nonce, aad, aad_len, in, len, out, tag);
 }
 
 static int import_p256_priv(const uint8_t priv[32], psa_key_usage_t usage,
@@ -189,6 +151,12 @@ static const miot_crypto_ops_t s_esp_crypto = {
 
 void miot_port_esp32_crypto_init(void)
 {
+    int st = miot_aes128_ccm_selftest();
+    if (st != 0) {
+        ESP_LOGE("MIOT-CRYPTO", "AES-128-CCM selftest failed rc=%d", st);
+    } else {
+        ESP_LOGI("MIOT-CRYPTO", "AES-128-CCM selftest OK");
+    }
     ensure_psa();
     miot_crypto_set_ops(&s_esp_crypto);
 }

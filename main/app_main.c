@@ -57,12 +57,12 @@ static uint32_t s_login_cnt;
 static int      s_was_bound;
 static volatile bool s_portal_req;
 
-static float    p_temp = 25.0f;
-static float    p_hum  = 50.0f;
-static uint16_t p_aqi  = 25;
-static float    p_tvoc = 0.05f;
-static uint16_t p_co2  = 550;
-static float    p_hcho = 0.00f;
+static float    p_temp = 0.0f;
+static float    p_hum  = 0.0f;
+static uint16_t p_aqi  = 0;
+static float    p_tvoc = 0.0f;
+static uint16_t p_co2  = 0;
+static float    p_hcho = 0.0f;
 static uint8_t  p_light_buzz = 1;
 
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000LL); }
@@ -197,11 +197,19 @@ static miot_prop_t s_props[] = {
 
 static void sync_prop_vars(const daikin_readings_t *r)
 {
-    p_temp = r->temp_c;
-    p_hum  = r->hum_pct;
-    p_aqi  = r->aqi > 600u ? 600u : r->aqi;
-    p_tvoc = airm_clamp_gas(r->tvoc_mg_m3);
-    p_co2  = r->co2_ppm > 8000u ? 8000u : r->co2_ppm;
+    if (r->flags & DAIKIN_F_TH) {
+        p_temp = r->temp_c;
+        p_hum  = r->hum_pct;
+    }
+    if (r->flags & DAIKIN_F_PM25) {
+        p_aqi = r->aqi > 600u ? 600u : r->aqi;
+    }
+    if (r->co2_ppm > 0u) {
+        p_co2 = r->co2_ppm > 8000u ? 8000u : r->co2_ppm;
+    }
+    if (r->flags & DAIKIN_F_TVOC) {
+        p_tvoc = airm_clamp_gas(r->tvoc_mg_m3);
+    }
     p_hcho = airm_clamp_gas(r->hcho_mg_m3);
 }
 
@@ -240,7 +248,10 @@ static int build_frame(uint8_t slot)
 
     if (!s_auth.bound) {
         int fl = miot_beacon_frame_hello(&cfg, s_fcnt, 2, s_frame, sizeof(s_frame));
-        if (fl < 0) return fl;
+        if (fl < 0) {
+            ESP_LOGE(TAG, "build_frame hello err=%d", fl);
+            return fl;
+        }
         s_frame[1] = 0x2A;
         s_flen = (uint8_t)fl;
         return fl;
@@ -250,7 +261,10 @@ static int build_frame(uint8_t slot)
     uint8_t objs[16];
     size_t n = encode_slot(objs, slot);
     int fl = miot_beacon_frame_v5_nomac(&cfg, s_fcnt, objs, n, s_frame, sizeof(s_frame));
-    if (fl < 0) return fl;
+    if (fl < 0) {
+        ESP_LOGE(TAG, "build_frame v5 err=%d", fl);
+        return fl;
+    }
     if (solicit_active()) s_frame[1] = 0x5B;
     s_flen = (uint8_t)fl;
     return fl;
@@ -609,8 +623,10 @@ void app_main(void)
             if ((uint32_t)(t - last_sens) >= 2000u) {
                 last_sens = t;
                 sync_prop_vars(&r);
-                airm_sched_update_values(&s_sched, t, p_temp, p_hum, p_aqi, p_tvoc, p_co2, p_hcho,
-                                         (r.flags & DAIKIN_F_TVOC) != 0);
+                if ((r.flags & DAIKIN_F_TH) != 0 || (uint32_t)(t - t_boot) >= 4000u) {
+                    airm_sched_update_values(&s_sched, t, p_temp, p_hum, p_aqi, p_tvoc, p_co2,
+                                             p_hcho, (r.flags & DAIKIN_F_TVOC) != 0);
+                }
             }
             if (gatt_miot_is_connected() && s_logged_in && (uint32_t)(t - last_gatt) >= 4000u) {
                 last_gatt = t;

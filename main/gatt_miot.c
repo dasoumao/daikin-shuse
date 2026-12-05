@@ -46,7 +46,7 @@ static uint16_t pick_chan(uint16_t pref, uint16_t alt1, uint16_t alt2, uint16_t 
     if (is_sub(pref)) return pref;
     if (is_sub(alt1)) return alt1;
     if (is_sub(alt2)) return alt2;
-    return pref ? pref : fallback;
+    return fallback;
 }
 
 void gatt_miot_set_pid(uint16_t pid)
@@ -164,7 +164,6 @@ static int gatt_access(uint16_t conn_handle, uint16_t attr_handle,
             s_auth_chan = s_h1b;
             miot_auth_on_0019(s_auth, buf, got);
         } else if (s_dev) {
-            s_spec_chan = s_h1b;
             miot_device_on_rx(s_dev, buf, got);
         }
         break;

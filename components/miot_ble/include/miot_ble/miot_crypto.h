@@ -91,6 +91,13 @@ int miot_ccm_decrypt(const uint8_t key[16], const uint8_t nonce[12],
                      const uint8_t *aad, size_t aad_len,
                      const uint8_t *in, size_t len, uint8_t *pt);
 
+/* ---------- 6. 可移植 RFC 3610 AES-128-CCM (tag=4B, nonce=12B) ---------- */
+
+int miot_aes128_ccm_4(int enc, const uint8_t key[16], const uint8_t nonce[12],
+                      const uint8_t *aad, size_t aad_len,
+                      const uint8_t *in, size_t len, uint8_t *out, uint8_t tag[4]);
+int miot_aes128_ccm_selftest(void);
+
 #ifdef __cplusplus
 }
 #endif
