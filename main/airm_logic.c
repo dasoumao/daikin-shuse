@@ -366,6 +366,45 @@ bool airm_parse_co2_cal_ppm(const char *s, uint16_t *out_ppm)
     return true;
 }
 
+bool airm_parse_float_range(const char *s, float min_v, float max_v, float *out_v)
+{
+    if (!s || !out_v) return false;
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    if (*s == '\0') return false;
+    char *end = NULL;
+    float v = strtof(s, &end);
+    if (end == s || !isfinite(v)) return false;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') end++;
+    if (*end != '\0' || v < min_v || v > max_v) return false;
+    *out_v = v;
+    return true;
+}
+
+static int16_t clamp_i16(long v, int16_t lo, int16_t hi)
+{
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return (int16_t)v;
+}
+
+bool airm_solve_th_cal(float raw_t, float raw_rh, float target_t, float target_rh,
+                       int16_t *out_temp_off_x10, int16_t *out_hum_off_x10)
+{
+    if (!out_temp_off_x10 || !out_hum_off_x10) return false;
+    if (!isfinite(raw_t) || !isfinite(raw_rh) ||
+        !isfinite(target_t) || !isfinite(target_rh)) return false;
+    if (raw_t < -40.0f || raw_t > 85.0f || raw_rh < 0.0f || raw_rh > 100.0f) return false;
+    if (target_t < -20.0f || target_t > 60.0f || target_rh < 1.0f || target_rh > 99.0f) return false;
+
+    int16_t toff = clamp_i16(lroundf((raw_t - target_t) * 10.0f), -50, 150);
+    float t_comp = raw_t - (float)toff / 10.0f;
+    float h_mag = raw_rh * magnus_es(raw_t) / magnus_es(t_comp);
+    int16_t hoff = clamp_i16(lroundf((target_rh - h_mag) * 10.0f), -200, 200);
+    *out_temp_off_x10 = toff;
+    *out_hum_off_x10 = hoff;
+    return true;
+}
+
 void airm_format_did_display(const uint8_t did[20], char *out, size_t cap)
 {
     if (!out || cap == 0u) return;

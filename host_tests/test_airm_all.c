@@ -418,8 +418,39 @@ static void test_aes_ccm_vectors(void)
           "88B devID CCM rejects wrong key");
 }
 
+static void test_th_target_cal(void)
+{
+    float v = 0.0f;
+    CHECK(airm_parse_float_range(" 23.8 ", -20.0f, 60.0f, &v) && fabsf(v - 23.8f) < 0.001f, "parse 23.8");
+    CHECK(airm_parse_float_range("-5.5", -20.0f, 60.0f, &v) && fabsf(v + 5.5f) < 0.001f, "parse -5.5");
+    CHECK(!airm_parse_float_range("", -20.0f, 60.0f, &v), "reject empty float");
+    CHECK(!airm_parse_float_range("23.8C", -20.0f, 60.0f, &v), "reject trailing C");
+    CHECK(!airm_parse_float_range("nan", -20.0f, 60.0f, &v), "reject nan");
+    CHECK(!airm_parse_float_range("60.1", -20.0f, 60.0f, &v), "reject above max");
+
+    int16_t toff = 0, hoff = 0;
+    float ot = 0.0f, oh = 0.0f;
+    CHECK(airm_solve_th_cal(29.7f, 36.2f, 24.0f, 50.0f, &toff, &hoff) && toff == 57,
+          "solve positive self-heating offset");
+    airm_comp_th(29.7f, 36.2f, toff, hoff, &ot, &oh);
+    CHECK(fabsf(ot - 24.0f) <= 0.1f && fabsf(oh - 50.0f) <= 0.15f,
+          "solved T/H round-trips cleanly via airm_comp_th");
+
+    CHECK(airm_solve_th_cal(22.0f, 55.0f, 23.5f, 50.0f, &toff, &hoff) && toff == -15,
+          "solve negative temp offset");
+    airm_comp_th(22.0f, 55.0f, toff, hoff, &ot, &oh);
+    CHECK(fabsf(ot - 23.5f) <= 0.1f && fabsf(oh - 50.0f) <= 0.15f,
+          "negative T/H cal round-trips cleanly");
+
+    CHECK(!airm_solve_th_cal(25.0f, 50.0f, 24.0f, 100.0f, &toff, &hoff), "reject out-of-range rh");
+    CHECK(!airm_solve_th_cal(NAN, 50.0f, 24.0f, 50.0f, &toff, &hoff), "reject NaN raw");
+    CHECK(airm_solve_th_cal(45.0f, 30.0f, 20.0f, 50.0f, &toff, &hoff) && toff == 150,
+          "clamp temp_off at 150");
+}
+
 int main(void)
 {
+    test_th_target_cal();
     test_aes_ccm_vectors();
     test_mac_derivation();
     test_gas_and_math();

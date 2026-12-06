@@ -104,6 +104,13 @@ uint16_t airm_pm25_to_iaqi(uint16_t pm25);
 /* 校验并解析手动 CO2 校准浓度（400~1500 ppm 纯整数字符串） */
 bool airm_parse_co2_cal_ppm(const char *s, uint16_t *out_ppm);
 
+/* 校验并解析区间内浮点数 */
+bool airm_parse_float_range(const char *s, float min_v, float max_v, float *out_v);
+
+/* 由稳态原始读数和参考表真实温湿度反算 temp_off_x10(-50..150) 与 hum_off_x10(-200..200) */
+bool airm_solve_th_cal(float raw_t, float raw_rh, float target_t, float target_rh,
+                       int16_t *out_temp_off_x10, int16_t *out_hum_off_x10);
+
 /* 将 20 字节 MIoT did 格式化为可读字符串（blt.xxx 或全零异常提示） */
 void airm_format_did_display(const uint8_t did[20], char *out, size_t cap);
 

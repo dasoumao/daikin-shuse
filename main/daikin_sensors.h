@@ -20,6 +20,8 @@ extern "C" {
 #define DAIKIN_F_HCHO_DETECTED  (1u << 7)
 
 typedef struct {
+    float    raw_temp_c;
+    float    raw_hum_pct;
     float    temp_c;
     float    hum_pct;
     float    tvoc_mg_m3;

@@ -223,7 +223,7 @@ static bb_bus_t *locate_i2c_dev(uint8_t addr7, const char *name)
     return NULL;
 }
 
-static bool read_hdc1080(float *t_out, float *h_out)
+static bool read_hdc1080(float *raw_t_out, float *raw_h_out, float *t_out, float *h_out)
 {
     if (!s_hdc_bus) s_hdc_bus = locate_i2c_dev(ADDR_HDC1080, "HDC1080");
     if (!s_hdc_bus) return false;
@@ -238,7 +238,13 @@ static bool read_hdc1080(float *t_out, float *h_out)
     float t_raw = ((float)tr / 65536.0f) * 165.0f - 40.0f;
     float h_raw = ((float)hr / 65536.0f) * 100.0f;
     if (t_raw < -40.0f || t_raw > 85.0f) return false;
-    airm_comp_th(t_raw, h_raw, s_cfg.temp_offset_x10, s_cfg.hum_offset_x10, t_out, h_out);
+    if (raw_t_out) *raw_t_out = t_raw;
+    if (raw_h_out) *raw_h_out = h_raw;
+    xSemaphoreTake(s_data_lock, portMAX_DELAY);
+    int16_t toff = s_cfg.temp_offset_x10;
+    int16_t hoff = s_cfg.hum_offset_x10;
+    xSemaphoreGive(s_data_lock);
+    airm_comp_th(t_raw, h_raw, toff, hoff, t_out, h_out);
     return true;
 }
 
@@ -427,12 +433,14 @@ static void sensor_task(void *arg)
 
         /* 每 10 秒（及开机第 0 秒）读 HDC1080 与 CM1106 */
         if ((sec % 10u) == 0u) {
-            float nt = 0.0f, nh = 0.0f;
-            if (read_hdc1080(&nt, &nh)) {
+            float rt = 0.0f, rh = 0.0f, nt = 0.0f, nh = 0.0f;
+            if (read_hdc1080(&rt, &rh, &nt, &nh)) {
                 th_ok = true;
                 t_c = nt;
                 h_pct = nh;
                 xSemaphoreTake(s_data_lock, portMAX_DELAY);
+                s_readings.raw_temp_c = rt;
+                s_readings.raw_hum_pct = rh;
                 s_readings.temp_c = nt;
                 s_readings.hum_pct = nh;
                 s_readings.flags |= DAIKIN_F_TH;
@@ -582,6 +590,11 @@ void daikin_sensors_apply_cfg(const daikin_user_cfg_t *cfg)
 {
     xSemaphoreTake(s_data_lock, portMAX_DELAY);
     s_cfg = *cfg;
+    if (s_readings.flags & DAIKIN_F_TH) {
+        airm_comp_th(s_readings.raw_temp_c, s_readings.raw_hum_pct,
+                     s_cfg.temp_offset_x10, s_cfg.hum_offset_x10,
+                     &s_readings.temp_c, &s_readings.hum_pct);
+    }
     xSemaphoreGive(s_data_lock);
 }
 

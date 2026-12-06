@@ -33,6 +33,9 @@ static uint32_t s_login_cnt;
 static gatt_miot_stats_t s_ble_stats;
 static int64_t s_last_http_us;
 static httpd_handle_t s_httpd;
+static bool s_has_ble_raw;
+static float s_ble_raw_t;
+static float s_ble_raw_h;
 
 static void touch_activity(void) { s_last_http_us = esp_timer_get_time(); }
 
@@ -94,8 +97,14 @@ static const char INDEX_HTML[] =
 "<div style='font-size:12px;color:#cf222e;margin-bottom:6px'>提示: 维护热点开启期间蓝牙已暂停，改完请点「重启回BLE模式」恢复米家连接</div>"
 "<div id='meta' style='font-size:12px;color:#57606a;margin-bottom:8px'>读取中...</div>"
 "<div class='g' id='vals'></div></div>"
+"<div class='c'><h3>温湿度长期稳态一键标定</h3>"
+"<div style='font-size:12px;color:#57606a;margin-bottom:6px'>纯BLE静置1小时后进页：系统已锁定进页瞬间无Wi-Fi自发热的原始底数，直接填旁边标准表读数即可自动反算。</div>"
+"<label>标准表实际温度 (℃)<input id='rt' type='number' step='0.1' min='-20' max='60' placeholder='如 23.8'></label>"
+"<label>标准表实际湿度 (%)<input id='rh' type='number' step='0.1' min='1' max='99' placeholder='如 50.5'></label>"
+"<div class='bs'><button class='s' type='button' onclick='doCalTh()'>一键标定温湿度</button></div>"
+"<div id='thmsg' style='font-size:13px;color:#0969da;margin-top:6px'></div></div>"
 "<div class='c'><h3>校准与上报参数</h3><form id='cf'>"
-"<label>温度负偏移 (0.1℃, 默认45=-4.5℃)<input name='temp_off' type='number' min='0' max='100'></label>"
+"<label>温度负偏移 (0.1℃, 默认45=-4.5℃)<input name='temp_off' type='number' min='-50' max='150'></label>"
 "<label>湿度微调 (0.1%, 默认0)<input name='hum_off' type='number' min='-200' max='200'></label>"
 "<label>TVOC系数 (0.1 ug/m3/ppb, 默认30=0.003mg)<input name='tvoc_scale' type='number' min='5' max='100'></label>"
 "<label>CO2手动校准基准 (400~1500 ppm, 默认420)<input name='co2_cal' type='number' min='400' max='1500' step='1'></label>"
@@ -137,6 +146,11 @@ static const char INDEX_HTML[] =
 "$('msg').textContent='正在按 '+v+' ppm 校准 CO2...';"
 "const r=await(await fetch('/api/cal_co2',{method:'POST',body:'ppm='+v})).json();"
 "$('msg').textContent=r.msg||'完成';load();}"
+"async function doCalTh(){const t=$('rt').value.trim(),h=$('rh').value.trim();"
+"if(!t||!h){$('thmsg').textContent='请填写标准表温度与湿度';return;}"
+"$('thmsg').textContent='正在反算并保存补偿参数...';"
+"const r=await(await fetch('/api/cal_th',{method:'POST',body:'temp='+encodeURIComponent(t)+'&hum='+encodeURIComponent(h)})).json();"
+"$('thmsg').textContent=r.msg||'完成';if(r.ok){$('cf').temp_off.value=r.temp_off;$('cf').hum_off.value=r.hum_off;load();}}"
 "async function doOta(){const f=$('fw').files[0];if(!f){alert('请选择 .bin 文件');return;}"
 "$('op').textContent='正在上传校验 '+f.size+' 字节，请勿断电...';"
 "const res=await fetch('/api/ota',{method:'POST',body:f});const j=await res.json();"
@@ -207,7 +221,7 @@ static esp_err_t h_config(httpd_req_t *req)
         s_cfg.co2_cal_ppm = ppm;
     }
     if (httpd_query_key_value(body, "temp_off", v, sizeof(v)) == ESP_OK)
-        s_cfg.temp_offset_x10 = (int16_t)clamp_int(atoi(v), 0, 100);
+        s_cfg.temp_offset_x10 = (int16_t)clamp_int(atoi(v), -50, 150);
     if (httpd_query_key_value(body, "hum_off", v, sizeof(v)) == ESP_OK)
         s_cfg.hum_offset_x10 = (int16_t)clamp_int(atoi(v), -200, 200);
     if (httpd_query_key_value(body, "tvoc_scale", v, sizeof(v)) == ESP_OK)
@@ -254,6 +268,46 @@ static esp_err_t h_cal_co2(httpd_req_t *req)
     }
     if (rc == 1) return send_json(req, "{\"ok\":false,\"msg\":\"CO2 预热未满 180 秒，请稍候\"}");
     return send_json(req, "{\"ok\":false,\"msg\":\"CO2 串口校准失败\"}");
+}
+
+static esp_err_t h_cal_th(httpd_req_t *req)
+{
+    touch_activity();
+    char body[96], ts[24], hs[24];
+    int len = req->content_len;
+    if (len <= 0 || len >= (int)sizeof(body)) {
+        return send_json(req, "{\"ok\":false,\"msg\":\"请求体无效\"}");
+    }
+    int got = httpd_req_recv(req, body, len);
+    if (got <= 0) return send_json(req, "{\"ok\":false,\"msg\":\"读取失败\"}");
+    body[got] = '\0';
+    float target_t = 0.0f, target_rh = 0.0f;
+    if (httpd_query_key_value(body, "temp", ts, sizeof(ts)) != ESP_OK ||
+        httpd_query_key_value(body, "hum", hs, sizeof(hs)) != ESP_OK ||
+        !airm_parse_float_range(ts, -20.0f, 60.0f, &target_t) ||
+        !airm_parse_float_range(hs, 1.0f, 99.0f, &target_rh)) {
+        return send_json(req, "{\"ok\":false,\"msg\":\"温度须为-20~60℃、湿度须为1~99%\"}");
+    }
+    daikin_readings_t r;
+    daikin_sensors_get_readings(&r);
+    float raw_t = s_has_ble_raw ? s_ble_raw_t : r.raw_temp_c;
+    float raw_h = s_has_ble_raw ? s_ble_raw_h : r.raw_hum_pct;
+    if (!s_has_ble_raw && !(r.flags & DAIKIN_F_TH)) {
+        return send_json(req, "{\"ok\":false,\"msg\":\"温湿度传感器尚未就绪\"}");
+    }
+    int16_t toff = 0, hoff = 0;
+    if (!airm_solve_th_cal(raw_t, raw_h, target_t, target_rh, &toff, &hoff)) {
+        return send_json(req, "{\"ok\":false,\"msg\":\"原始读数异常或超出有效范围\"}");
+    }
+    s_cfg.temp_offset_x10 = toff;
+    s_cfg.hum_offset_x10 = hoff;
+    save_cfg_nvs(&s_cfg);
+    daikin_sensors_apply_cfg(&s_cfg);
+    char resp[192];
+    snprintf(resp, sizeof(resp),
+             "{\"ok\":true,\"temp_off\":%d,\"hum_off\":%d,\"msg\":\"标定完成：温度偏移=%d(%.1f℃)，湿度微调=%d(%.1f%%)\"}",
+             (int)toff, (int)hoff, (int)toff, -(double)toff / 10.0, (int)hoff, (double)hoff / 10.0);
+    return send_json(req, resp);
 }
 
 static esp_err_t h_reset_tvoc(httpd_req_t *req)
@@ -383,6 +437,12 @@ void maint_portal_start(const daikin_user_cfg_t *cfg, const uint8_t bt_mac_msb[6
     s_did_hex[sizeof(s_did_hex) - 1] = '\0';
     touch_activity();
 
+    daikin_readings_t r0;
+    daikin_sensors_get_readings(&r0);
+    s_has_ble_raw = (r0.flags & DAIKIN_F_TH) != 0;
+    s_ble_raw_t = r0.raw_temp_c;
+    s_ble_raw_h = r0.raw_hum_pct;
+
     ESP_LOGW(TAG, "正在关闭 BLE 并启动 Wi-Fi 维护与 OTA 门户...");
     if (ble_gap_adv_active()) ble_gap_adv_stop();
     if (nimble_port_stop() == 0) {
@@ -412,7 +472,7 @@ void maint_portal_start(const daikin_user_cfg_t *cfg, const uint8_t bt_mac_msb[6
     ESP_ERROR_CHECK(esp_wifi_start());
 
     httpd_config_t hcfg = HTTPD_DEFAULT_CONFIG();
-    hcfg.max_uri_handlers = 10;
+    hcfg.max_uri_handlers = 12;
     hcfg.stack_size = 6144;
     hcfg.recv_wait_timeout = 30;
     ESP_ERROR_CHECK(httpd_start(&s_httpd, &hcfg));
@@ -422,6 +482,7 @@ void maint_portal_start(const daikin_user_cfg_t *cfg, const uint8_t bt_mac_msb[6
         { "/api/status",     HTTP_GET,  h_status,     NULL },
         { "/api/config",     HTTP_POST, h_config,     NULL },
         { "/api/cal_co2",    HTTP_POST, h_cal_co2,    NULL },
+        { "/api/cal_th",     HTTP_POST, h_cal_th,     NULL },
         { "/api/reset_tvoc", HTTP_POST, h_reset_tvoc, NULL },
         { "/api/rotate_mac", HTTP_POST, h_rotate_mac, NULL },
         { "/api/unbind",     HTTP_POST, h_unbind,     NULL },

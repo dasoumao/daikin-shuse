@@ -451,6 +451,27 @@ static void cli_task(void *arg)
                 ESP_LOGW(TAG, "CO2校准基准须为 %u~%u ppm 整数",
                          DAIKIN_CO2_CAL_MIN_PPM, DAIKIN_CO2_CAL_MAX_PPM);
             }
+        } else if (!strncmp(line, "cal_th ", 7)) {
+            char *p = line + 7;
+            while (*p == ' ') p++;
+            char *sp = strchr(p, ' ');
+            float tt = 0.0f, th = 0.0f;
+            daikin_readings_t r;
+            daikin_sensors_get_readings(&r);
+            int16_t toff = 0, hoff = 0;
+            if (sp) { *sp++ = '\0'; }
+            if (!sp || !airm_parse_float_range(p, -20.0f, 60.0f, &tt) ||
+                !airm_parse_float_range(sp, 1.0f, 99.0f, &th) ||
+                !(r.flags & DAIKIN_F_TH) ||
+                !airm_solve_th_cal(r.raw_temp_c, r.raw_hum_pct, tt, th, &toff, &hoff)) {
+                ESP_LOGW(TAG, "cal_th 失败: 用法 cal_th <T -20..60> <RH 1..99>");
+            } else {
+                s_cfg.temp_offset_x10 = toff;
+                s_cfg.hum_offset_x10 = hoff;
+                save_cfg_nvs(&s_cfg);
+                daikin_sensors_apply_cfg(&s_cfg);
+                ESP_LOGI(TAG, "cal_th OK temp_off=%d hum_off=%d", (int)toff, (int)hoff);
+            }
         } else if (!strcmp(line, "reset_tvoc")) {
             daikin_sensors_reset_tvoc_baseline();
         } else if (!strcmp(line, "portal")) {
@@ -469,7 +490,7 @@ static void cli_task(void *arg)
         } else if (!strcmp(line, "reboot")) {
             esp_restart();
         } else if (!strcmp(line, "help")) {
-            ESP_LOGI(TAG, "CLI: info | cal [400..1500] | reset_tvoc | portal | mac_next | unbind | factory | reboot");
+            ESP_LOGI(TAG, "CLI: info | cal [400..1500] | cal_th <T> <RH> | reset_tvoc | portal | mac_next | unbind | factory | reboot");
         }
     }
 }
