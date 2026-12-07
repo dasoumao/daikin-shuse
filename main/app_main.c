@@ -535,31 +535,27 @@ static void init_ble_stack(void)
 
 static void handle_btn_event(airm_btn_event_t ev, uint32_t t)
 {
-    if (ev == AIRM_BTN_CLICK_WAKE) {
+    if (ev == AIRM_BTN_CLICK_1) {
         if (maint_portal_is_active()) { esp_restart(); }
         s_wake_until = t + WAKE_WINDOW_MS;
         s_solicit_until = t + WAKE_WINDOW_MS;
-        ESP_LOGI(TAG, "短按唤醒 120s 连接窗口");
+        ESP_LOGI(TAG, "短按1下 -> 唤醒 120s BLE 连接窗口");
         if (build_frame(AIRM_SLOT_TEMP) >= 0) adv_refresh();
-    } else if (ev == AIRM_BTN_CLICK_PORTAL) {
+    } else if (ev == AIRM_BTN_CLICK_2) {
         if (!maint_portal_is_active()) {
-            ESP_LOGW(TAG, "三/四击触发 Wi-Fi 维护门户");
+            ESP_LOGW(TAG, "短按2下 -> 开启 Wi-Fi 维护门户");
             s_portal_req = true;
         }
-    } else if (ev == AIRM_BTN_CLICK_CO2_CAL) {
-        if (!maint_portal_is_active()) {
-            ESP_LOGW(TAG, "已拒绝在纯BLE模式下五击校准CO2：请先三/四击开启Wi-Fi门户");
-            return;
-        }
-        ESP_LOGW(TAG, "Wi-Fi模式下五击触发 CO2 手动校准 (%u ppm)", s_cfg.co2_cal_ppm);
+    } else if (ev == AIRM_BTN_CLICK_4) {
+        ESP_LOGW(TAG, "连按4下 -> 触发 CO2 手动校准 (%u ppm)", s_cfg.co2_cal_ppm);
         int rc = daikin_sensors_calibrate_co2(s_cfg.co2_cal_ppm);
         daikin_sensors_flash_cal_result(rc == 0);
-    } else if (ev == AIRM_BTN_HOLD_UNBIND) {
-        ESP_LOGW(TAG, "长按 8~12 秒 -> 仅解绑米家并重启");
+    } else if (ev == AIRM_BTN_HOLD_2S) {
+        ESP_LOGW(TAG, "长按 2 秒 -> 仅清除米家绑定并重启");
         erase_ident_only();
         esp_restart();
-    } else if (ev == AIRM_BTN_HOLD_FACTORY) {
-        ESP_LOGW(TAG, "长按 12~18 秒 -> 全片清空 NVS 恢复出厂");
+    } else if (ev == AIRM_BTN_HOLD_5S) {
+        ESP_LOGW(TAG, "长按 5 秒 -> 全片清空 NVS 恢复出厂");
         nvs_flash_erase();
         esp_restart();
     }

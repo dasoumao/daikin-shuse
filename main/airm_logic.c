@@ -75,6 +75,20 @@ uint8_t airm_sgp30_crc8(const uint8_t data[2])
     }
     return crc;
 }
+
+void airm_sgp30_build_set_baseline(uint16_t eco2_base, uint16_t tvoc_base, uint8_t out_cmd[8])
+{
+    if (!out_cmd) return;
+    /* SGP30 0x2015 读回顺序为 [eCO2, TVOC]，但 0x201E 写回顺序规定相反：[TVOC, eCO2] */
+    out_cmd[0] = 0x20u;
+    out_cmd[1] = 0x1Eu;
+    out_cmd[2] = (uint8_t)(tvoc_base >> 8);
+    out_cmd[3] = (uint8_t)(tvoc_base & 0xFFu);
+    out_cmd[4] = airm_sgp30_crc8(out_cmd + 2);
+    out_cmd[5] = (uint8_t)(eco2_base >> 8);
+    out_cmd[6] = (uint8_t)(eco2_base & 0xFFu);
+    out_cmd[7] = airm_sgp30_crc8(out_cmd + 5);
+}
 uint8_t airm_cm1106_crc(const uint8_t *buf, size_t len)
 {
     uint8_t sum = 0;
@@ -303,26 +317,26 @@ airm_btn_event_t airm_btn_tick(airm_btn_t *b, uint32_t now_ms, bool is_pressed)
     }
     if (!b->pressed && is_pressed) {
         b->pressed = true;
+        b->hold5_emitted = false;
         b->press_start_ms = now_ms;
         return AIRM_BTN_NONE;
     }
     if (b->pressed && is_pressed) {
+        uint32_t dur = (uint32_t)(now_ms - b->press_start_ms);
+        if (!b->hold5_emitted && dur >= 5000u) {
+            b->hold5_emitted = true;
+            b->click_count = 0;
+            return AIRM_BTN_HOLD_5S;
+        }
         return AIRM_BTN_NONE;
     }
     if (b->pressed && !is_pressed) {
         b->pressed = false;
         uint32_t dur = (uint32_t)(now_ms - b->press_start_ms);
-        if (dur >= 18000u) {
+        if (b->hold5_emitted) return AIRM_BTN_NONE;
+        if (dur >= 2000u) {
             b->click_count = 0;
-            return AIRM_BTN_NONE;
-        }
-        if (dur >= 12000u) {
-            b->click_count = 0;
-            return AIRM_BTN_HOLD_FACTORY;
-        }
-        if (dur >= 8000u) {
-            b->click_count = 0;
-            return AIRM_BTN_HOLD_UNBIND;
+            return AIRM_BTN_HOLD_2S;
         }
         if (dur >= 1500u) {
             b->click_count = 0;
@@ -337,9 +351,10 @@ airm_btn_event_t airm_btn_tick(airm_btn_t *b, uint32_t now_ms, bool is_pressed)
     if (b->click_count > 0 && (uint32_t)(now_ms - b->last_release_ms) >= 650u) {
         uint8_t n = b->click_count;
         b->click_count = 0;
-        if (n >= 5u) return AIRM_BTN_CLICK_CO2_CAL;
-        if (n >= 3u) return AIRM_BTN_CLICK_PORTAL;
-        return AIRM_BTN_CLICK_WAKE;
+        if (n == 1u) return AIRM_BTN_CLICK_1;
+        if (n == 2u) return AIRM_BTN_CLICK_2;
+        if (n == 4u) return AIRM_BTN_CLICK_4;
+        return AIRM_BTN_NONE;
     }
     return AIRM_BTN_NONE;
 }
@@ -348,9 +363,8 @@ uint8_t airm_btn_hold_stage(const airm_btn_t *b, uint32_t now_ms)
 {
     if (!b->pressed || b->boot_ignore_release) return 0u;
     uint32_t dur = (uint32_t)(now_ms - b->press_start_ms);
-    if (dur >= 18000u) return 3u;
-    if (dur >= 12000u) return 2u;
-    if (dur >= 8000u)  return 1u;
+    if (dur >= 5000u) return 2u;
+    if (dur >= 2000u) return 1u;
     return 0u;
 }
 

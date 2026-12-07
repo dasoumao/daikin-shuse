@@ -95,6 +95,14 @@ static void test_gas_and_math(void)
     const uint8_t sgp_sample[2] = { 0xBE, 0xEF };
     CHECK(airm_sgp30_crc8(sgp_sample) == 0x92u, "Sensirion CRC8 0xBEEF == 0x92");
 
+    uint8_t sgp_cmd[8];
+    airm_sgp30_build_set_baseline(0x1234u, 0xBEEFu, sgp_cmd);
+    CHECK(sgp_cmd[0] == 0x20u && sgp_cmd[1] == 0x1Eu &&
+          sgp_cmd[2] == 0xBEu && sgp_cmd[3] == 0xEFu && sgp_cmd[4] == 0x92u &&
+          sgp_cmd[5] == 0x12u && sgp_cmd[6] == 0x34u &&
+          sgp_cmd[7] == airm_sgp30_crc8(sgp_cmd + 5),
+          "SGP30 0x201E writes tvoc_base before eco2_base with CRCs");
+
     uint8_t cm420[6] = { 0x11, 0x03, 0x03, 0x01, 0xA4, 0x00 };
     cm420[5] = airm_cm1106_crc(cm420, 5);
     CHECK(cm420[5] == 0x44u, "CM1106 420ppm cal frame checksum");
@@ -185,45 +193,30 @@ static void test_button_fsm(void)
     airm_btn_t b;
     airm_btn_init(&b);
     uint32_t t = 1000;
-    CHECK(sim_clicks(&b, &t, 1) == AIRM_BTN_CLICK_WAKE, "1-click wakes");
-    CHECK(sim_clicks(&b, &t, 2) == AIRM_BTN_CLICK_WAKE, "2-click also wakes safely");
-    CHECK(sim_clicks(&b, &t, 3) == AIRM_BTN_CLICK_PORTAL, "3-click opens portal");
-    CHECK(sim_clicks(&b, &t, 4) == AIRM_BTN_CLICK_PORTAL, "4-click opens portal");
-    CHECK(sim_clicks(&b, &t, 5) == AIRM_BTN_CLICK_CO2_CAL, "5-click emits CO2 cal event");
+    CHECK(sim_clicks(&b, &t, 1) == AIRM_BTN_CLICK_1, "1-click wakes BLE");
+    CHECK(sim_clicks(&b, &t, 2) == AIRM_BTN_CLICK_2, "2-click opens Wi-Fi portal");
+    CHECK(sim_clicks(&b, &t, 3) == AIRM_BTN_NONE, "3-click safely ignored as misclick guard");
+    CHECK(sim_clicks(&b, &t, 4) == AIRM_BTN_CLICK_4, "4-click triggers CO2 cal");
+    CHECK(sim_clicks(&b, &t, 5) == AIRM_BTN_NONE, "5-click safely ignored");
+
+    t += 200; airm_btn_tick(&b, t, true);
+    t += 2200;
+    CHECK(airm_btn_hold_stage(&b, t) == 1u, "2s hold stage 1");
+    t += 100;
+    CHECK(airm_btn_tick(&b, t, false) == AIRM_BTN_HOLD_2S, "2~5s release -> unbind");
 
     t += 200; airm_btn_tick(&b, t, true);
     t += 5000;
-    CHECK(airm_btn_hold_stage(&b, t) == 0u, "5s hold stays safe stage 0");
-    t += 100;
-    CHECK(airm_btn_tick(&b, t, false) == AIRM_BTN_NONE, "5s hold release is harmless");
-
-    t += 200; airm_btn_tick(&b, t, true);
-    t += 9000;
-    CHECK(airm_btn_hold_stage(&b, t) == 1u, "9s hold stage 1");
-    CHECK(airm_btn_tick(&b, t, true) == AIRM_BTN_NONE, "no fire while still holding 9s");
-    t += 100;
-    CHECK(airm_btn_tick(&b, t, false) == AIRM_BTN_HOLD_UNBIND, "8~12s release -> unbind");
-
-    t += 200; airm_btn_tick(&b, t, true);
-    t += 14000;
-    CHECK(airm_btn_hold_stage(&b, t) == 2u, "14s hold stage 2");
-    CHECK(airm_btn_tick(&b, t, true) == AIRM_BTN_NONE, "no fire while still holding 14s");
-    t += 100;
-    CHECK(airm_btn_tick(&b, t, false) == AIRM_BTN_HOLD_FACTORY, "12~18s release -> full erase");
-
-    t += 200; airm_btn_tick(&b, t, true);
-    t += 18500;
-    CHECK(airm_btn_hold_stage(&b, t) == 3u, "18.5s hold enters cancel stage 3");
-    t += 100;
-    CHECK(airm_btn_tick(&b, t, false) == AIRM_BTN_NONE, ">=18s hold release cancels safely");
+    CHECK(airm_btn_hold_stage(&b, t) == 2u, "5s hold stage 2");
+    CHECK(airm_btn_tick(&b, t, true) == AIRM_BTN_HOLD_5S, "5s hold -> full erase");
 
     airm_btn_init_state(&b, true);
     t += 100; CHECK(airm_btn_tick(&b, t, true) == AIRM_BTN_NONE, "boot hold ignored");
-    t += 19000;
-    CHECK(airm_btn_tick(&b, t, true) == AIRM_BTN_NONE, "boot hold >=18s ignored");
+    t += 6000;
+    CHECK(airm_btn_tick(&b, t, true) == AIRM_BTN_NONE, "boot hold >=5s ignored");
     CHECK(airm_btn_hold_stage(&b, t) == 0u, "boot hold stage stays 0");
     t += 100; CHECK(airm_btn_tick(&b, t, false) == AIRM_BTN_NONE, "boot release no spurious click");
-    CHECK(sim_clicks(&b, &t, 1) == AIRM_BTN_CLICK_WAKE, "normal click works after boot release");
+    CHECK(sim_clicks(&b, &t, 1) == AIRM_BTN_CLICK_1, "normal click works after boot release");
 }
 
 static void test_mibeacon_and_spec(void)

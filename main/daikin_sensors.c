@@ -1,6 +1,7 @@
 #include "daikin_sensors.h"
 #include "airm_logic.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "driver/gpio.h"
@@ -61,7 +62,7 @@ typedef struct {
     uint32_t magic;
 } sgp_nvs_blob_t;
 
-#define SGP_BLOB_MAGIC 0x53475031u
+#define SGP_BLOB_MAGIC 0x53475032u
 
 typedef struct {
     int sda;
@@ -87,6 +88,7 @@ static bool s_sgp_hum_set;
 static uint16_t s_sgp_last_ah;
 static bool s_sgp_base_loaded;
 static bool s_sgp_base_restored;
+static volatile bool s_sgp_reset_req;
 static sgp_nvs_blob_t s_sgp_base;
 static int64_t s_last_hour_us;
 static bool s_cm_uart_ok;
@@ -346,13 +348,8 @@ static bool sgp_init_hw(void)
     s_sgp_base_restored = false;
     ESP_LOGI(TAG, "SGP30 init ok feat=0x%04X base_loaded=%d", feat, s_sgp_base_loaded);
     if (s_sgp_base_loaded) {
-        uint8_t cmd[8] = {
-            0x20, 0x1E,
-            (uint8_t)(s_sgp_base.co2_base >> 8), (uint8_t)s_sgp_base.co2_base, 0,
-            (uint8_t)(s_sgp_base.tvoc_base >> 8), (uint8_t)s_sgp_base.tvoc_base, 0
-        };
-        cmd[4] = airm_sgp30_crc8(cmd + 2);
-        cmd[7] = airm_sgp30_crc8(cmd + 5);
+        uint8_t cmd[8];
+        airm_sgp30_build_set_baseline(s_sgp_base.co2_base, s_sgp_base.tvoc_base, cmd);
         if (bb_write(s_sgp_bus, ADDR_SGP30, cmd, sizeof(cmd))) {
             vTaskDelay(pdMS_TO_TICKS(15));
             s_sgp_base_restored = true;
@@ -368,6 +365,15 @@ static void sgp_tick_1hz(bool th_ok, float t_c, float hum_pct,
                          uint16_t *tvoc_ppb_out, float *tvoc_mg_out, uint16_t *flags_io)
 {
     int64_t now = esp_timer_get_time();
+    if (s_sgp_reset_req) {
+        s_sgp_reset_req = false;
+        memset(&s_sgp_base, 0, sizeof(s_sgp_base));
+        s_sgp_base_loaded = false;
+        s_sgp_base_restored = false;
+        s_sgp_ready = false;
+        s_sgp_retry_us = 0;
+        s_last_hour_us = now;
+    }
     if (!s_sgp_ready) {
         if (now < s_sgp_retry_us) return;
         s_sgp_retry_us = now + 10000000LL;
@@ -489,9 +495,17 @@ static void sensor_task(void *arg)
         }
 
         /* 每 1 秒严格采样 SGP30 + 更新运行时间 */
+        xSemaphoreTake(s_data_lock, portMAX_DELAY);
+        th_ok = (s_readings.flags & DAIKIN_F_TH) != 0;
+        if (th_ok) {
+            t_c = s_readings.temp_c;
+            h_pct = s_readings.hum_pct;
+        }
+        uint16_t s_flags = s_readings.flags;
+        xSemaphoreGive(s_data_lock);
+
         uint16_t t_ppb = 0;
         float t_mg = 0.0f;
-        uint16_t s_flags = s_readings.flags;
         sgp_tick_1hz(th_ok, t_c, h_pct, &t_ppb, &t_mg, &s_flags);
 
         xSemaphoreTake(s_data_lock, portMAX_DELAY);
@@ -588,7 +602,11 @@ void daikin_sensors_init(const daikin_user_cfg_t *cfg)
 
 void daikin_sensors_apply_cfg(const daikin_user_cfg_t *cfg)
 {
+    bool th_shifted = false;
     xSemaphoreTake(s_data_lock, portMAX_DELAY);
+    int dt = (int)cfg->temp_offset_x10 - (int)s_cfg.temp_offset_x10;
+    int dh = (int)cfg->hum_offset_x10 - (int)s_cfg.hum_offset_x10;
+    th_shifted = (abs(dt) >= 5 || abs(dh) >= 20);
     s_cfg = *cfg;
     if (s_readings.flags & DAIKIN_F_TH) {
         airm_comp_th(s_readings.raw_temp_c, s_readings.raw_hum_pct,
@@ -596,6 +614,10 @@ void daikin_sensors_apply_cfg(const daikin_user_cfg_t *cfg)
                      &s_readings.temp_c, &s_readings.hum_pct);
     }
     xSemaphoreGive(s_data_lock);
+    if (th_shifted) {
+        ESP_LOGI(TAG, "T/H offset shifted (dt=%d dh=%d) -> resetting SGP30 baseline", dt, dh);
+        daikin_sensors_reset_tvoc_baseline();
+    }
 }
 
 void daikin_sensors_get_readings(daikin_readings_t *out)
@@ -636,12 +658,14 @@ void daikin_sensors_reset_tvoc_baseline(void)
         nvs_commit(h);
         nvs_close(h);
     }
-    memset(&s_sgp_base, 0, sizeof(s_sgp_base));
-    s_sgp_base_loaded = false;
-    s_sgp_base_restored = false;
-    s_sgp_ready = false;
-    s_sgp_retry_us = 0;
-    s_last_hour_us = esp_timer_get_time();
+    xSemaphoreTake(s_data_lock, portMAX_DELAY);
+    s_readings.tvoc_ppb = 0;
+    s_readings.tvoc_mg_m3 = 0.0f;
+    s_readings.flags = (uint16_t)((s_readings.flags & ~DAIKIN_F_TVOC) | DAIKIN_F_TVOC_WARMUP);
+    s_readings.sgp_hours = 0;
+    s_readings.sgp_base_valid = false;
+    xSemaphoreGive(s_data_lock);
+    s_sgp_reset_req = true;
     ESP_LOGI(TAG, "SGP30 baseline cleared");
 }
 
@@ -649,14 +673,7 @@ void daikin_sensors_update_leds(const daikin_readings_t *r, bool led_enable,
                                 bool portal_mode, bool wake_active, uint8_t hold_stage)
 {
     uint32_t ms = (uint32_t)(esp_timer_get_time() / 1000LL);
-    if (hold_stage >= 3u) {
-        gpio_set_level(PIN_LED_CO2, 0);
-        gpio_set_level(PIN_LED_TVOC, 0);
-        gpio_set_level(PIN_LED_PM25, 0);
-        gpio_set_level(PIN_LED_STAT, 0);
-        return;
-    }
-    if (hold_stage == 2u) {
+    if (hold_stage >= 2u) {
         int on = ((ms / 150u) & 1u) != 0u;
         gpio_set_level(PIN_LED_CO2, on);
         gpio_set_level(PIN_LED_TVOC, on);

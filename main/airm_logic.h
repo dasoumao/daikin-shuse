@@ -37,11 +37,11 @@ typedef enum {
 
 typedef enum {
     AIRM_BTN_NONE = 0,
-    AIRM_BTN_CLICK_WAKE = 1,
-    AIRM_BTN_CLICK_PORTAL = 4,
-    AIRM_BTN_CLICK_CO2_CAL = 5,
-    AIRM_BTN_HOLD_UNBIND = 8,
-    AIRM_BTN_HOLD_FACTORY = 12,
+    AIRM_BTN_CLICK_1 = 1,
+    AIRM_BTN_CLICK_2 = 2,
+    AIRM_BTN_CLICK_4 = 4,
+    AIRM_BTN_HOLD_2S = 20,
+    AIRM_BTN_HOLD_5S = 50,
 } airm_btn_event_t;
 
 typedef struct {
@@ -67,6 +67,7 @@ typedef struct {
 
 typedef struct {
     bool     pressed;
+    bool     hold5_emitted;
     bool     boot_ignore_release;
     uint32_t press_start_ms;
     uint32_t last_release_ms;
@@ -84,9 +85,10 @@ float airm_clamp_gas(float val);
 void airm_comp_th(float t_raw, float rh_raw, int16_t temp_off_x10, int16_t hum_off_x10,
                   float *t_out, float *h_out);
 
-/* SGP30 绝对湿度补偿值（8.8 定点数 g/m3 * 256）与 CRC8 */
+/* SGP30 绝对湿度补偿值（8.8 定点数 g/m3 * 256）、CRC8 与 0x201E 基线写回帧 */
 uint16_t airm_sgp30_abs_hum_8_8(float t_c, float rh_pct);
 uint8_t airm_sgp30_crc8(const uint8_t data[2]);
+void airm_sgp30_build_set_baseline(uint16_t eco2_base, uint16_t tvoc_base, uint8_t out_cmd[8]);
 
 /* CM1106 / ZE08 校验与帧解析 */
 uint8_t airm_cm1106_crc(const uint8_t *buf, size_t len);
