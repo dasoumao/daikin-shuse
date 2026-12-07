@@ -37,11 +37,11 @@ typedef enum {
 
 typedef enum {
     AIRM_BTN_NONE = 0,
-    AIRM_BTN_CLICK_1 = 1,
-    AIRM_BTN_CLICK_3 = 3,
-    AIRM_BTN_CLICK_4 = 4,
-    AIRM_BTN_HOLD_5S = 5,
-    AIRM_BTN_HOLD_10S = 10,
+    AIRM_BTN_CLICK_WAKE = 1,
+    AIRM_BTN_CLICK_PORTAL = 4,
+    AIRM_BTN_CLICK_CO2_CAL = 5,
+    AIRM_BTN_HOLD_UNBIND = 8,
+    AIRM_BTN_HOLD_FACTORY = 12,
 } airm_btn_event_t;
 
 typedef struct {
@@ -67,7 +67,6 @@ typedef struct {
 
 typedef struct {
     bool     pressed;
-    bool     hold10_emitted;
     bool     boot_ignore_release;
     uint32_t press_start_ms;
     uint32_t last_release_ms;

@@ -649,7 +649,14 @@ void daikin_sensors_update_leds(const daikin_readings_t *r, bool led_enable,
                                 bool portal_mode, bool wake_active, uint8_t hold_stage)
 {
     uint32_t ms = (uint32_t)(esp_timer_get_time() / 1000LL);
-    if (hold_stage >= 2u) {
+    if (hold_stage >= 3u) {
+        gpio_set_level(PIN_LED_CO2, 0);
+        gpio_set_level(PIN_LED_TVOC, 0);
+        gpio_set_level(PIN_LED_PM25, 0);
+        gpio_set_level(PIN_LED_STAT, 0);
+        return;
+    }
+    if (hold_stage == 2u) {
         int on = ((ms / 150u) & 1u) != 0u;
         gpio_set_level(PIN_LED_CO2, on);
         gpio_set_level(PIN_LED_TVOC, on);

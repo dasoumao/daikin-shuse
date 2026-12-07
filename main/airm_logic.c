@@ -303,28 +303,32 @@ airm_btn_event_t airm_btn_tick(airm_btn_t *b, uint32_t now_ms, bool is_pressed)
     }
     if (!b->pressed && is_pressed) {
         b->pressed = true;
-        b->hold10_emitted = false;
         b->press_start_ms = now_ms;
         return AIRM_BTN_NONE;
     }
     if (b->pressed && is_pressed) {
-        uint32_t dur = (uint32_t)(now_ms - b->press_start_ms);
-        if (!b->hold10_emitted && dur >= 10000u) {
-            b->hold10_emitted = true;
-            b->click_count = 0;
-            return AIRM_BTN_HOLD_10S;
-        }
         return AIRM_BTN_NONE;
     }
     if (b->pressed && !is_pressed) {
         b->pressed = false;
         uint32_t dur = (uint32_t)(now_ms - b->press_start_ms);
-        if (b->hold10_emitted) return AIRM_BTN_NONE;
-        if (dur >= 5000u) {
+        if (dur >= 18000u) {
             b->click_count = 0;
-            return AIRM_BTN_HOLD_5S;
+            return AIRM_BTN_NONE;
         }
-        if (dur >= 50u && dur < 1500u) {
+        if (dur >= 12000u) {
+            b->click_count = 0;
+            return AIRM_BTN_HOLD_FACTORY;
+        }
+        if (dur >= 8000u) {
+            b->click_count = 0;
+            return AIRM_BTN_HOLD_UNBIND;
+        }
+        if (dur >= 1500u) {
+            b->click_count = 0;
+            return AIRM_BTN_NONE;
+        }
+        if (dur >= 50u) {
             if (b->click_count < 20u) b->click_count++;
             b->last_release_ms = now_ms;
         }
@@ -333,19 +337,20 @@ airm_btn_event_t airm_btn_tick(airm_btn_t *b, uint32_t now_ms, bool is_pressed)
     if (b->click_count > 0 && (uint32_t)(now_ms - b->last_release_ms) >= 650u) {
         uint8_t n = b->click_count;
         b->click_count = 0;
-        if (n >= 4u) return AIRM_BTN_CLICK_4;
-        if (n == 3u) return AIRM_BTN_CLICK_3;
-        return AIRM_BTN_CLICK_1;
+        if (n >= 5u) return AIRM_BTN_CLICK_CO2_CAL;
+        if (n >= 3u) return AIRM_BTN_CLICK_PORTAL;
+        return AIRM_BTN_CLICK_WAKE;
     }
     return AIRM_BTN_NONE;
 }
 
 uint8_t airm_btn_hold_stage(const airm_btn_t *b, uint32_t now_ms)
 {
-    if (!b->pressed) return 0u;
+    if (!b->pressed || b->boot_ignore_release) return 0u;
     uint32_t dur = (uint32_t)(now_ms - b->press_start_ms);
-    if (dur >= 10000u) return 2u;
-    if (dur >= 5000u) return 1u;
+    if (dur >= 18000u) return 3u;
+    if (dur >= 12000u) return 2u;
+    if (dur >= 8000u)  return 1u;
     return 0u;
 }
 
