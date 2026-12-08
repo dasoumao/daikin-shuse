@@ -96,6 +96,56 @@ uint8_t airm_cm1106_crc(const uint8_t *buf, size_t len)
     return (uint8_t)(256u - sum);
 }
 
+void airm_cm1106_build_query_abc(uint8_t out_cmd[4])
+{
+    if (!out_cmd) return;
+    out_cmd[0] = 0x11u;
+    out_cmd[1] = 0x01u;
+    out_cmd[2] = 0x0Fu;
+    out_cmd[3] = airm_cm1106_crc(out_cmd, 3);
+}
+
+bool airm_cm1106_parse_abc_resp(const uint8_t *resp, size_t len, airm_cm1106_abc_t *out)
+{
+    if (!resp || len != 10u || !out) return false;
+    if (resp[0] != 0x16u || resp[1] != 0x07u || resp[2] != 0x0Fu) return false;
+    if (resp[9] != airm_cm1106_crc(resp, 9u)) return false;
+    if (resp[4] != 0x00u && resp[4] != 0x02u) return false;
+    out->df1 = resp[3];
+    out->enabled = (resp[4] == 0x00u);
+    out->cycle_days = resp[5];
+    out->base_ppm = (uint16_t)(((uint16_t)resp[6] << 8) | resp[7]);
+    out->df6 = resp[8];
+    return true;
+}
+
+bool airm_cm1106_build_set_abc(const airm_cm1106_abc_t *cfg, uint8_t out_cmd[10])
+{
+    if (!cfg || !out_cmd) return false;
+    if (cfg->cycle_days < DAIKIN_CO2_ABC_MIN_DAYS ||
+        cfg->cycle_days > DAIKIN_CO2_ABC_MAX_DAYS) return false;
+    if (cfg->base_ppm < DAIKIN_CO2_ABC_MIN_PPM ||
+        cfg->base_ppm > DAIKIN_CO2_ABC_MAX_PPM) return false;
+    out_cmd[0] = 0x11u;
+    out_cmd[1] = 0x07u;
+    out_cmd[2] = 0x10u;
+    out_cmd[3] = cfg->df1 ? cfg->df1 : 0x64u;
+    out_cmd[4] = cfg->enabled ? 0x00u : 0x02u;
+    out_cmd[5] = cfg->cycle_days;
+    out_cmd[6] = (uint8_t)(cfg->base_ppm >> 8);
+    out_cmd[7] = (uint8_t)(cfg->base_ppm & 0xFFu);
+    out_cmd[8] = cfg->df6 ? cfg->df6 : 0x64u;
+    out_cmd[9] = airm_cm1106_crc(out_cmd, 9u);
+    return true;
+}
+
+bool airm_cm1106_check_set_abc_ack(const uint8_t *resp, size_t len)
+{
+    if (!resp || len != 4u) return false;
+    return resp[0] == 0x16u && resp[1] == 0x01u && resp[2] == 0x10u &&
+           resp[3] == airm_cm1106_crc(resp, 3u);
+}
+
 uint8_t airm_ze08_crc(const uint8_t frame[9])
 {
     uint8_t sum = 0;

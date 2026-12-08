@@ -36,6 +36,7 @@ static httpd_handle_t s_httpd;
 static bool s_has_ble_raw;
 static float s_ble_raw_t;
 static float s_ble_raw_h;
+static uint32_t s_ble_entry_uptime;
 
 static void touch_activity(void) { s_last_http_us = esp_timer_get_time(); }
 
@@ -99,6 +100,8 @@ static const char INDEX_HTML[] =
 "<div class='g' id='vals'></div></div>"
 "<div class='c'><h3>温湿度长期稳态一键标定</h3>"
 "<div style='font-size:12px;color:#57606a;margin-bottom:6px'>纯BLE静置1小时后进页：系统已锁定进页瞬间无Wi-Fi自发热的原始底数，直接填旁边标准表读数即可自动反算。</div>"
+"<div id='bleth' style='font-size:12px;color:#0969da;background:#f0f6fc;padding:6px 8px;border-radius:6px;margin-bottom:6px'>读取进页锁定底数中...</div>"
+"<div id='thwarn' style='font-size:12px;color:#9a6700;margin-bottom:6px'></div>"
 "<label>标准表实际温度 (℃)<input id='rt' type='number' step='0.1' min='-20' max='60' placeholder='如 23.8'></label>"
 "<label>标准表实际湿度 (%)<input id='rh' type='number' step='0.1' min='1' max='99' placeholder='如 50.5'></label>"
 "<div class='bs'><button class='s' type='button' onclick='doCalTh()'>一键标定温湿度</button></div>"
@@ -119,24 +122,41 @@ static const char INDEX_HTML[] =
 "<button class='w' onclick=\"post('/api/unbind')\">解绑米家并重启</button>"
 "<button class='g2' onclick=\"post('/api/reboot')\">重启回BLE模式</button>"
 "</div><div id='msg'></div></div>"
+"<div class='c'><h3>CO2 自动基线校准 (CM1106 硬件 ABC)</h3>"
+"<div style='font-size:12px;color:#57606a;margin-bottom:6px'>日常有开窗通风建议开启，长期密闭不开窗建议关闭并改用手动校准；修改后跨断电自动记忆。</div>"
+"<div id='abcst' style='font-size:12px;color:#57606a;margin-bottom:6px'>读取硬件 ABC 状态中...</div>"
+"<label>硬件 ABC 开关<select id='abc_en'><option value='1'>开启</option><option value='0'>关闭</option></select></label>"
+"<label>校准周期 (1~30 天)<input id='abc_days' type='number' min='1' max='30' step='1'></label>"
+"<label>归位基准 (400~500 ppm)<input id='abc_ppm' type='number' min='400' max='500' step='1'></label>"
+"<div class='bs'><button class='s' type='button' onclick='doSetAbc()'>写入传感器 ABC 设置</button>"
+"<button type='button' onclick='doQueryAbc()'>重新读取硬件状态</button></div>"
+"<div id='abcmsg' style='font-size:13px;color:#0969da;margin-top:6px'></div></div>"
 "<div class='c'><h3>网页 OTA 升级 (仅限应用镜像 .bin &le; 1.5MB)</h3>"
 "<input id='fw' type='file' accept='.bin'> <button onclick='doOta()'>上传并升级</button>"
 "<div id='op' style='font-size:13px;margin-top:6px'></div></div>"
 "<script>"
 "const $=id=>document.getElementById(id);"
-"let loaded=false;"
+"let loaded=false,abcLoaded=false;"
 "async function load(){try{const r=await(await fetch('/api/status')).json();"
 "$('meta').textContent=`固件: v${r.fw} | MAC: ${r.mac} | 米家: ${r.bound?'已绑定('+r.did+')':'未绑定'} | BLE: ${r.ble} | PM: ${r.pm_type} | SGP: ${r.sgp_hours}h${r.sgp_base?'(有基线)':''} | 运行: ${r.uptime}s`;"
+"const bt=r.ble_th.ok?`<small style='display:block;font-size:11px;color:#57606a'>纯BLE锁定推算: ${r.ble_th.t.toFixed(1)} ℃</small>`:'';"
+"const bh=r.ble_th.ok?`<small style='display:block;font-size:11px;color:#57606a'>纯BLE锁定推算: ${r.ble_th.h.toFixed(1)} %</small>`:'';"
 "$('vals').innerHTML=`"
-"<div class='m'>温度<b>${r.temp.toFixed(1)} ℃</b></div>"
-"<div class='m'>湿度<b>${r.hum.toFixed(1)} %</b></div>"
+"<div class='m'>温度 (Wi-Fi实时)<b>${r.temp.toFixed(1)} ℃</b>${bt}</div>"
+"<div class='m'>湿度 (Wi-Fi实时)<b>${r.hum.toFixed(1)} %</b>${bh}</div>"
 "<div class='m'>CO2 (${r.co2_warm?'预热':'就绪'})<b>${r.co2} ppm</b></div>"
 "<div class='m'>PM2.5 / AQI<b>${r.pm25} / ${r.aqi}</b></div>"
 "<div class='m'>TVOC (${r.tvoc_warm?'预热':r.tvoc_ppb+'ppb'})<b>${r.tvoc.toFixed(2)} mg/m³</b></div>"
 "<div class='m'>甲醛 (${r.hcho_det?'已接':'未接'})<b>${r.hcho.toFixed(2)} mg/m³</b></div>`;"
 "if(!loaded){loaded=true;const f=$('cf');f.temp_off.value=r.cfg.temp_off;f.hum_off.value=r.cfg.hum_off;"
 "f.tvoc_scale.value=r.cfg.tvoc_scale;f.co2_cal.value=r.cfg.co2_cal;f.aqi_mode.value=r.cfg.aqi_mode;"
-"f.hcho_mode.value=r.cfg.hcho_mode;f.led.value=r.cfg.led;}}catch(e){}}"
+"f.hcho_mode.value=r.cfg.hcho_mode;f.led.value=r.cfg.led;}"
+"if(r.ble_th.ok){$('bleth').textContent=`进页前纯BLE底数推算: ${r.ble_th.t.toFixed(1)} ℃ / ${r.ble_th.h.toFixed(1)} % (原始 ${r.ble_th.raw_t.toFixed(1)}℃ / ${r.ble_th.raw_h.toFixed(1)}%)`;"
+"$('thwarn').textContent=r.ble_th.up<1800?`注意：进页前仅运行 ${Math.floor(r.ble_th.up/60)} 分钟，刚开机/OTA可能有余热，建议纯BLE静置满60分钟再标定`:'';}"
+"else{$('bleth').textContent='进页瞬间温湿度尚未就绪，建议重启回BLE等待几秒后再进页';$('thwarn').textContent='';}"
+"if(r.abc.ok){$('abcst').textContent=`当前硬件状态：${r.abc.en?'已开启':'已关闭'} | 周期 ${r.abc.days} 天 | 归位基准 ${r.abc.ppm} ppm`;"
+"if(!abcLoaded){abcLoaded=true;$('abc_en').value=r.abc.en?'1':'0';$('abc_days').value=r.abc.days;$('abc_ppm').value=r.abc.ppm;}}"
+"else{$('abcst').textContent='当前硬件状态：暂未读取到（可点下方按钮重试）';}}catch(e){}}"
 "$('cf').onsubmit=async e=>{e.preventDefault();const p=new URLSearchParams(new FormData(e.target)).toString();"
 "const r=await(await fetch('/api/config',{method:'POST',body:p})).json();$('msg').textContent=r.msg||'已保存';load();};"
 "async function post(u){$('msg').textContent='执行中...';const r=await(await fetch(u,{method:'POST'})).json();"
@@ -151,6 +171,14 @@ static const char INDEX_HTML[] =
 "$('thmsg').textContent='正在反算并保存补偿参数...';"
 "const r=await(await fetch('/api/cal_th',{method:'POST',body:'temp='+encodeURIComponent(t)+'&hum='+encodeURIComponent(h)})).json();"
 "$('thmsg').textContent=r.msg||'完成';if(r.ok){$('cf').temp_off.value=r.temp_off;$('cf').hum_off.value=r.hum_off;load();}}"
+"async function doQueryAbc(){$('abcmsg').textContent='正在读取传感器 ABC...';"
+"const r=await(await fetch('/api/co2_abc',{method:'POST',body:'mode=query'})).json();"
+"$('abcmsg').textContent=r.msg||'完成';if(r.ok){abcLoaded=false;load();}}"
+"async function doSetAbc(){const en=$('abc_en').value,d=Number($('abc_days').value),p=Number($('abc_ppm').value);"
+"if(!Number.isInteger(d)||d<1||d>30||!Number.isInteger(p)||p<400||p>500){$('abcmsg').textContent='周期须为 1~30 整数，基准须为 400~500 ppm 整数';return;}"
+"$('abcmsg').textContent='正在写入传感器 ABC...';"
+"const r=await(await fetch('/api/co2_abc',{method:'POST',body:`en=${en}&days=${d}&ppm=${p}`})).json();"
+"$('abcmsg').textContent=r.msg||'完成';if(r.ok){abcLoaded=false;load();}}"
 "async function doOta(){const f=$('fw').files[0];if(!f){alert('请选择 .bin 文件');return;}"
 "$('op').textContent='正在上传校验 '+f.size+' 字节，请勿断电...';"
 "const res=await fetch('/api/ota',{method:'POST',body:f});const j=await res.json();"
@@ -177,12 +205,19 @@ static esp_err_t h_status(httpd_req_t *req)
              (unsigned long)s_ble_stats.conn_cnt, (unsigned long)s_ble_stats.disc_cnt,
              (unsigned long)s_login_cnt, (unsigned long)s_ble_stats.wr10,
              (unsigned long)s_ble_stats.wr19, (unsigned long)s_ble_stats.wr1a);
-    char buf[680];
+    float ble_t = 0.0f, ble_h = 0.0f;
+    if (s_has_ble_raw) {
+        airm_comp_th(s_ble_raw_t, s_ble_raw_h, s_cfg.temp_offset_x10, s_cfg.hum_offset_x10,
+                     &ble_t, &ble_h);
+    }
+    char buf[1024];
     snprintf(buf, sizeof(buf),
         "{\"fw\":\"%s\",\"mac\":\"%02X:%02X:%02X:%02X:%02X:%02X\",\"bound\":%s,\"did\":\"%s\",\"ble\":\"%s\","
         "\"pm_type\":\"%s\",\"uptime\":%lu,\"sgp_hours\":%lu,\"sgp_base\":%s,"
         "\"temp\":%.1f,\"hum\":%.1f,\"pm25\":%u,\"aqi\":%u,\"co2\":%u,\"co2_warm\":%s,"
         "\"tvoc\":%.3f,\"tvoc_ppb\":%u,\"tvoc_warm\":%s,\"hcho\":%.3f,\"hcho_det\":%s,"
+        "\"ble_th\":{\"ok\":%s,\"t\":%.1f,\"h\":%.1f,\"raw_t\":%.1f,\"raw_h\":%.1f,\"up\":%lu},"
+        "\"abc\":{\"ok\":%s,\"en\":%s,\"days\":%u,\"ppm\":%u},"
         "\"cfg\":{\"temp_off\":%d,\"hum_off\":%d,\"tvoc_scale\":%u,\"co2_cal\":%u,"
         "\"aqi_mode\":%u,\"hcho_mode\":%u,\"led\":%u}}",
         AIRM_FW_VERSION,
@@ -195,6 +230,10 @@ static esp_err_t h_status(httpd_req_t *req)
         r.tvoc_mg_m3, r.tvoc_ppb,
         (r.flags & DAIKIN_F_TVOC_WARMUP) ? "true" : "false",
         r.hcho_mg_m3, (r.flags & DAIKIN_F_HCHO_DETECTED) ? "true" : "false",
+        s_has_ble_raw ? "true" : "false", ble_t, ble_h, s_ble_raw_t, s_ble_raw_h,
+        (unsigned long)s_ble_entry_uptime,
+        r.co2_abc_valid ? "true" : "false", r.co2_abc_enabled ? "true" : "false",
+        r.co2_abc_days, r.co2_abc_ppm,
         s_cfg.temp_offset_x10, s_cfg.hum_offset_x10, s_cfg.tvoc_ug_per_ppb_x10,
         s_cfg.co2_cal_ppm, s_cfg.aqi_mode, s_cfg.hcho_mode, s_cfg.led_enable);
     return send_json(req, buf);
@@ -268,6 +307,54 @@ static esp_err_t h_cal_co2(httpd_req_t *req)
     }
     if (rc == 1) return send_json(req, "{\"ok\":false,\"msg\":\"CO2 预热未满 180 秒，请稍候\"}");
     return send_json(req, "{\"ok\":false,\"msg\":\"CO2 串口校准失败\"}");
+}
+
+static esp_err_t h_co2_abc(httpd_req_t *req)
+{
+    touch_activity();
+    char body[96] = {0}, v[24];
+    if (req->content_len > 0) {
+        if (req->content_len >= (int)sizeof(body)) {
+            return send_json(req, "{\"ok\":false,\"msg\":\"请求体无效\"}");
+        }
+        int got = httpd_req_recv(req, body, req->content_len);
+        if (got <= 0) return send_json(req, "{\"ok\":false,\"msg\":\"读取失败\"}");
+        body[got] = '\0';
+    }
+    if (body[0] == '\0' || (httpd_query_key_value(body, "mode", v, sizeof(v)) == ESP_OK && strcmp(v, "query") == 0)) {
+        airm_cm1106_abc_t abc;
+        if (!daikin_sensors_query_co2_abc(&abc)) {
+            return send_json(req, "{\"ok\":false,\"msg\":\"读取 CM1106 硬件 ABC 失败，请稍后重试\"}");
+        }
+        char resp[192];
+        snprintf(resp, sizeof(resp),
+                 "{\"ok\":true,\"msg\":\"硬件 ABC：%s（周期 %u 天，归位基准 %u ppm）\"}",
+                 abc.enabled ? "已开启" : "已关闭", abc.cycle_days, abc.base_ppm);
+        return send_json(req, resp);
+    }
+    char ev[8], dv[16], pv[16];
+    if (httpd_query_key_value(body, "en", ev, sizeof(ev)) != ESP_OK ||
+        httpd_query_key_value(body, "days", dv, sizeof(dv)) != ESP_OK ||
+        httpd_query_key_value(body, "ppm", pv, sizeof(pv)) != ESP_OK) {
+        return send_json(req, "{\"ok\":false,\"msg\":\"缺少 ABC 参数\"}");
+    }
+    char *e1 = NULL, *e2 = NULL;
+    long days = strtol(dv, &e1, 10), ppm = strtol(pv, &e2, 10);
+    if ((strcmp(ev, "0") != 0 && strcmp(ev, "1") != 0) ||
+        !dv[0] || !e1 || *e1 || !pv[0] || !e2 || *e2 ||
+        days < DAIKIN_CO2_ABC_MIN_DAYS || days > DAIKIN_CO2_ABC_MAX_DAYS ||
+        ppm < DAIKIN_CO2_ABC_MIN_PPM || ppm > DAIKIN_CO2_ABC_MAX_PPM) {
+        return send_json(req, "{\"ok\":false,\"msg\":\"ABC 周期须为 1~30 天，基准须为 400~500 ppm 整数\"}");
+    }
+    bool en = (ev[0] == '1');
+    if (!daikin_sensors_set_co2_abc(en, (uint8_t)days, (uint16_t)ppm)) {
+        return send_json(req, "{\"ok\":false,\"msg\":\"写入 CM1106 硬件 ABC 失败，请重试\"}");
+    }
+    char resp[192];
+    snprintf(resp, sizeof(resp),
+             "{\"ok\":true,\"msg\":\"硬件 ABC 已写入：%s（周期 %ld 天，基准 %ld ppm）\"}",
+             en ? "开启" : "关闭", days, ppm);
+    return send_json(req, resp);
 }
 
 static esp_err_t h_cal_th(httpd_req_t *req)
@@ -442,6 +529,8 @@ void maint_portal_start(const daikin_user_cfg_t *cfg, const uint8_t bt_mac_msb[6
     s_has_ble_raw = (r0.flags & DAIKIN_F_TH) != 0;
     s_ble_raw_t = r0.raw_temp_c;
     s_ble_raw_h = r0.raw_hum_pct;
+    s_ble_entry_uptime = r0.uptime_sec;
+    if (!r0.co2_abc_valid) daikin_sensors_query_co2_abc(NULL);
 
     ESP_LOGW(TAG, "正在关闭 BLE 并启动 Wi-Fi 维护与 OTA 门户...");
     if (ble_gap_adv_active()) ble_gap_adv_stop();
@@ -472,7 +561,7 @@ void maint_portal_start(const daikin_user_cfg_t *cfg, const uint8_t bt_mac_msb[6
     ESP_ERROR_CHECK(esp_wifi_start());
 
     httpd_config_t hcfg = HTTPD_DEFAULT_CONFIG();
-    hcfg.max_uri_handlers = 12;
+    hcfg.max_uri_handlers = 14;
     hcfg.stack_size = 6144;
     hcfg.recv_wait_timeout = 30;
     ESP_ERROR_CHECK(httpd_start(&s_httpd, &hcfg));
@@ -482,6 +571,7 @@ void maint_portal_start(const daikin_user_cfg_t *cfg, const uint8_t bt_mac_msb[6
         { "/api/status",     HTTP_GET,  h_status,     NULL },
         { "/api/config",     HTTP_POST, h_config,     NULL },
         { "/api/cal_co2",    HTTP_POST, h_cal_co2,    NULL },
+        { "/api/co2_abc",    HTTP_POST, h_co2_abc,    NULL },
         { "/api/cal_th",     HTTP_POST, h_cal_th,     NULL },
         { "/api/reset_tvoc", HTTP_POST, h_reset_tvoc, NULL },
         { "/api/rotate_mac", HTTP_POST, h_rotate_mac, NULL },

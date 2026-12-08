@@ -90,8 +90,20 @@ uint16_t airm_sgp30_abs_hum_8_8(float t_c, float rh_pct);
 uint8_t airm_sgp30_crc8(const uint8_t data[2]);
 void airm_sgp30_build_set_baseline(uint16_t eco2_base, uint16_t tvoc_base, uint8_t out_cmd[8]);
 
-/* CM1106 / ZE08 校验与帧解析 */
+typedef struct {
+    bool     enabled;
+    uint8_t  cycle_days;
+    uint16_t base_ppm;
+    uint8_t  df1;
+    uint8_t  df6;
+} airm_cm1106_abc_t;
+
+/* CM1106 / ZE08 校验与帧解析 / ABC 自动基线协议 */
 uint8_t airm_cm1106_crc(const uint8_t *buf, size_t len);
+void airm_cm1106_build_query_abc(uint8_t out_cmd[4]);
+bool airm_cm1106_parse_abc_resp(const uint8_t *resp, size_t len, airm_cm1106_abc_t *out);
+bool airm_cm1106_build_set_abc(const airm_cm1106_abc_t *cfg, uint8_t out_cmd[10]);
+bool airm_cm1106_check_set_abc_ack(const uint8_t *resp, size_t len);
 uint8_t airm_ze08_crc(const uint8_t frame[9]);
 bool airm_parse_ze08_frame(const uint8_t frame[9], float *hcho_mg_m3);
 

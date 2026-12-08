@@ -13,7 +13,7 @@ extern "C" {
 #endif
 
 /* 树色空气检测仪（BLE）shuse.airm.ss006 官方 MIoT PID、广播名与固件版本 */
-#define AIRM_FW_VERSION         "1.2.6"
+#define AIRM_FW_VERSION         "1.2.7"
 #define AIRM_PID                0x6651
 #define AIRM_BLE_NAME           "SS006"
 
@@ -23,6 +23,7 @@ extern "C" {
 #define AIRM_NVS_KEY_ID         "ident"
 #define AIRM_NVS_KEY_FCNT       "fcnt"
 #define AIRM_NVS_KEY_SGP_BASE   "sgp_base"
+#define AIRM_NVS_KEY_CO2_ABC    "co2_abc"
 #define AIRM_MIGRATION_MAGIC    0x6651DA1Bu
 
 /* 米家树色 6 个属性槽位（顺序与 eid 对应） */
@@ -42,9 +43,13 @@ extern "C" {
 #define DAIKIN_HCHO_AUTO        0
 #define DAIKIN_HCHO_OFF         1
 
-/* CM1106 手动 CO2 校准参考浓度合法范围（ppm） */
+/* CM1106 手动 CO2 校准与硬件 ABC 合法范围 */
 #define DAIKIN_CO2_CAL_MIN_PPM  400u
 #define DAIKIN_CO2_CAL_MAX_PPM  1500u
+#define DAIKIN_CO2_ABC_MIN_DAYS 1u
+#define DAIKIN_CO2_ABC_MAX_DAYS 30u
+#define DAIKIN_CO2_ABC_MIN_PPM  400u
+#define DAIKIN_CO2_ABC_MAX_PPM  500u
 
 /* 持久化用户配置（通过 Wi-Fi 维护网页或串口 CLI 修改） */
 typedef struct {

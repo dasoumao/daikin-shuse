@@ -458,9 +458,61 @@ static void test_th_target_cal(void)
           "clamp temp_off at 150");
 }
 
+static void test_cm1106_abc_protocol(void)
+{
+    uint8_t qcmd[4];
+    static const uint8_t exp_q[4] = { 0x11, 0x01, 0x0F, 0xDF };
+    airm_cm1106_build_query_abc(qcmd);
+    CHECK(memcmp(qcmd, exp_q, 4) == 0, "CM1106 0x0F query frame matches datasheet");
+
+    static const uint8_t resp_closed[10] = { 0x16, 0x07, 0x0F, 0x64, 0x02, 0x07, 0x01, 0x90, 0x64, 0x72 };
+    airm_cm1106_abc_t abc = {0};
+    CHECK(airm_cm1106_parse_abc_resp(resp_closed, 10, &abc) &&
+          !abc.enabled && abc.cycle_days == 7 && abc.base_ppm == 400 &&
+          abc.df1 == 0x64 && abc.df6 == 0x64,
+          "parse 0x0F closed 7d/400ppm response");
+
+    static const uint8_t resp_open_15d[10] = { 0x16, 0x07, 0x0F, 0x64, 0x00, 0x0F, 0x01, 0xA4, 0x64, 0x58 };
+    CHECK(airm_cm1106_parse_abc_resp(resp_open_15d, 10, &abc) &&
+          abc.enabled && abc.cycle_days == 15 && abc.base_ppm == 420,
+          "parse 0x0F open 15d/420ppm response");
+
+    uint8_t bad_crc[10] = { 0x16, 0x07, 0x0F, 0x64, 0x02, 0x07, 0x01, 0x90, 0x64, 0x73 };
+    CHECK(!airm_cm1106_parse_abc_resp(bad_crc, 10, &abc), "reject bad 0x0F checksum");
+    uint8_t bad_df2[10] = { 0x16, 0x07, 0x0F, 0x64, 0x01, 0x07, 0x01, 0x90, 0x64, 0x73 };
+    CHECK(!airm_cm1106_parse_abc_resp(bad_df2, 10, &abc), "reject invalid 0x0F switch byte");
+
+    uint8_t scmd[10];
+    airm_cm1106_abc_t cfg_on = { .enabled = true, .cycle_days = 7, .base_ppm = 400 };
+    static const uint8_t exp_on[10] = { 0x11, 0x07, 0x10, 0x64, 0x00, 0x07, 0x01, 0x90, 0x64, 0x78 };
+    CHECK(airm_cm1106_build_set_abc(&cfg_on, scmd) && memcmp(scmd, exp_on, 10) == 0,
+          "build 0x10 open 7d/400ppm matches datasheet");
+
+    airm_cm1106_abc_t cfg_off = { .enabled = false, .cycle_days = 7, .base_ppm = 400, .df1 = 0x64, .df6 = 0x64 };
+    static const uint8_t exp_off[10] = { 0x11, 0x07, 0x10, 0x64, 0x02, 0x07, 0x01, 0x90, 0x64, 0x76 };
+    CHECK(airm_cm1106_build_set_abc(&cfg_off, scmd) && memcmp(scmd, exp_off, 10) == 0,
+          "build 0x10 close 7d/400ppm matches datasheet");
+
+    airm_cm1106_abc_t bad_days = { .enabled = true, .cycle_days = 0, .base_ppm = 400 };
+    CHECK(!airm_cm1106_build_set_abc(&bad_days, scmd), "reject 0 cycle days");
+    bad_days.cycle_days = 31;
+    CHECK(!airm_cm1106_build_set_abc(&bad_days, scmd), "reject 31 cycle days");
+    airm_cm1106_abc_t bad_ppm = { .enabled = true, .cycle_days = 7, .base_ppm = 399 };
+    CHECK(!airm_cm1106_build_set_abc(&bad_ppm, scmd), "reject 399 baseline ppm");
+    bad_ppm.base_ppm = 501;
+    CHECK(!airm_cm1106_build_set_abc(&bad_ppm, scmd), "reject 501 baseline ppm");
+
+    static const uint8_t ack_ok[4] = { 0x16, 0x01, 0x10, 0xD9 };
+    static const uint8_t ack_bad[4] = { 0x16, 0x01, 0x10, 0xD8 };
+    CHECK(airm_cm1106_check_set_abc_ack(ack_ok, 4), "accept 0x10 ack 16 01 10 D9");
+    CHECK(!airm_cm1106_check_set_abc_ack(ack_bad, 4), "reject bad 0x10 ack checksum");
+    CHECK(!airm_cm1106_check_set_abc_ack(ack_ok, 3), "reject truncated 0x10 ack");
+}
+
 int main(void)
 {
     test_th_target_cal();
+    test_cm1106_abc_protocol();
     test_aes_ccm_vectors();
     test_mac_derivation();
     test_gas_and_math();

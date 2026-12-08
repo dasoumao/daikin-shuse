@@ -93,6 +93,20 @@ static sgp_nvs_blob_t s_sgp_base;
 static int64_t s_last_hour_us;
 static bool s_cm_uart_ok;
 static bool s_ze_uart_ok;
+static airm_cm1106_abc_t s_cm_abc = {
+    .enabled = true, .cycle_days = 7, .base_ppm = 400, .df1 = 0x64, .df6 = 0x64
+};
+static bool s_cm_abc_valid;
+static bool s_cm_abc_probed;
+
+typedef struct {
+    uint32_t magic;
+    uint8_t  enabled;
+    uint8_t  cycle_days;
+    uint16_t base_ppm;
+} co2_abc_nvs_t;
+
+#define CO2_ABC_NVS_MAGIC 0x41424331u
 
 static void bb_delay(void) { esp_rom_delay_us(BB_HALF_US); }
 
@@ -275,6 +289,106 @@ static bool read_cm1106(uint16_t *co2_ppm)
     if (resp[7] != airm_cm1106_crc(resp, 7)) return false;
     *co2_ppm = (uint16_t)(((uint16_t)resp[3] << 8) | resp[4]);
     return true;
+}
+
+static bool co2_abc_nvs_load(co2_abc_nvs_t *out)
+{
+    nvs_handle_t h;
+    if (nvs_open(AIRM_NVS_NS, NVS_READONLY, &h) != ESP_OK) return false;
+    co2_abc_nvs_t tmp;
+    size_t len = sizeof(tmp);
+    esp_err_t err = nvs_get_blob(h, AIRM_NVS_KEY_CO2_ABC, &tmp, &len);
+    nvs_close(h);
+    if (err != ESP_OK || len != sizeof(tmp) || tmp.magic != CO2_ABC_NVS_MAGIC) return false;
+    if (tmp.cycle_days < DAIKIN_CO2_ABC_MIN_DAYS || tmp.cycle_days > DAIKIN_CO2_ABC_MAX_DAYS) return false;
+    if (tmp.base_ppm < DAIKIN_CO2_ABC_MIN_PPM || tmp.base_ppm > DAIKIN_CO2_ABC_MAX_PPM) return false;
+    *out = tmp;
+    return true;
+}
+
+static void co2_abc_nvs_save(bool enabled, uint8_t cycle_days, uint16_t base_ppm)
+{
+    nvs_handle_t h;
+    if (nvs_open(AIRM_NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;
+    co2_abc_nvs_t val = {
+        .magic = CO2_ABC_NVS_MAGIC,
+        .enabled = enabled ? 1u : 0u,
+        .cycle_days = cycle_days,
+        .base_ppm = base_ppm,
+    };
+    if (nvs_set_blob(h, AIRM_NVS_KEY_CO2_ABC, &val, sizeof(val)) == ESP_OK) nvs_commit(h);
+    nvs_close(h);
+}
+
+static void cm1106_update_abc_cache(const airm_cm1106_abc_t *abc)
+{
+    xSemaphoreTake(s_data_lock, portMAX_DELAY);
+    s_cm_abc = *abc;
+    s_cm_abc_valid = true;
+    s_readings.co2_abc_valid = true;
+    s_readings.co2_abc_enabled = abc->enabled;
+    s_readings.co2_abc_days = abc->cycle_days;
+    s_readings.co2_abc_ppm = abc->base_ppm;
+    xSemaphoreGive(s_data_lock);
+}
+
+bool daikin_sensors_query_co2_abc(airm_cm1106_abc_t *out)
+{
+    if (!s_cm_uart_ok) return false;
+    uint8_t cmd[4], resp[10];
+    airm_cm1106_build_query_abc(cmd);
+    xSemaphoreTake(s_cm_lock, portMAX_DELAY);
+    uart_flush_input(CM_UART);
+    int wr = uart_write_bytes(CM_UART, cmd, sizeof(cmd));
+    int rd = (wr == 4) ? uart_read_bytes(CM_UART, resp, sizeof(resp), pdMS_TO_TICKS(350)) : -1;
+    xSemaphoreGive(s_cm_lock);
+    airm_cm1106_abc_t abc;
+    if (rd <= 0 || !airm_cm1106_parse_abc_resp(resp, (size_t)rd, &abc)) {
+        ESP_LOGW(TAG, "CO2 ABC query failed rd=%d", rd);
+        return false;
+    }
+    cm1106_update_abc_cache(&abc);
+    if (out) *out = abc;
+    return true;
+}
+
+static bool cm1106_apply_abc(bool enabled, uint8_t cycle_days, uint16_t base_ppm, bool save_nvs)
+{
+    if (!s_cm_uart_ok) return false;
+    xSemaphoreTake(s_data_lock, portMAX_DELAY);
+    bool had_valid = s_cm_abc_valid;
+    airm_cm1106_abc_t cfg = s_cm_abc;
+    xSemaphoreGive(s_data_lock);
+    if (!had_valid) {
+        airm_cm1106_abc_t probed;
+        if (daikin_sensors_query_co2_abc(&probed)) cfg = probed;
+    }
+    cfg.enabled = enabled;
+    cfg.cycle_days = cycle_days;
+    cfg.base_ppm = base_ppm;
+    uint8_t cmd[10], resp[4];
+    if (!airm_cm1106_build_set_abc(&cfg, cmd)) return false;
+    xSemaphoreTake(s_cm_lock, portMAX_DELAY);
+    uart_flush_input(CM_UART);
+    int wr = uart_write_bytes(CM_UART, cmd, sizeof(cmd));
+    int rd = (wr == 10) ? uart_read_bytes(CM_UART, resp, sizeof(resp), pdMS_TO_TICKS(350)) : -1;
+    xSemaphoreGive(s_cm_lock);
+    if (rd <= 0 || !airm_cm1106_check_set_abc_ack(resp, (size_t)rd)) {
+        ESP_LOGW(TAG, "CO2 ABC set failed rd=%d", rd);
+        return false;
+    }
+    if (save_nvs) co2_abc_nvs_save(enabled, cycle_days, base_ppm);
+    vTaskDelay(pdMS_TO_TICKS(50));
+    if (!daikin_sensors_query_co2_abc(NULL)) {
+        cm1106_update_abc_cache(&cfg);
+    }
+    ESP_LOGI(TAG, "CO2 ABC set ok en=%d days=%u ppm=%u", (int)enabled, cycle_days, base_ppm);
+    return true;
+}
+
+bool daikin_sensors_set_co2_abc(bool enabled, uint8_t cycle_days, uint16_t base_ppm)
+{
+    return cm1106_apply_abc(enabled, cycle_days, base_ppm, true);
 }
 
 static bool read_ze08(float *hcho_out)
@@ -463,6 +577,21 @@ static void sensor_task(void *arg)
                 s_readings.flags = (uint16_t)((s_readings.flags & ~DAIKIN_F_CO2_WARMUP) | DAIKIN_F_CO2);
             }
             xSemaphoreGive(s_data_lock);
+            if (co2_ok && !s_cm_abc_probed) {
+                airm_cm1106_abc_t hw;
+                if (daikin_sensors_query_co2_abc(&hw)) {
+                    s_cm_abc_probed = true;
+                    co2_abc_nvs_t saved;
+                    if (co2_abc_nvs_load(&saved) &&
+                        (hw.enabled != (saved.enabled != 0u) ||
+                         hw.cycle_days != saved.cycle_days ||
+                         hw.base_ppm != saved.base_ppm)) {
+                        ESP_LOGI(TAG, "Restoring NVS CO2 ABC: en=%u days=%u ppm=%u",
+                                 saved.enabled, saved.cycle_days, saved.base_ppm);
+                        cm1106_apply_abc(saved.enabled != 0u, saved.cycle_days, saved.base_ppm, false);
+                    }
+                }
+            }
         }
 
         /* 每 2 秒读 PM2105 / PM2005 */

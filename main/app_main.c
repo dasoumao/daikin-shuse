@@ -472,6 +472,40 @@ static void cli_task(void *arg)
                 daikin_sensors_apply_cfg(&s_cfg);
                 ESP_LOGI(TAG, "cal_th OK temp_off=%d hum_off=%d", (int)toff, (int)hoff);
             }
+        } else if (!strcmp(line, "co2_abc")) {
+            airm_cm1106_abc_t abc;
+            if (daikin_sensors_query_co2_abc(&abc)) {
+                ESP_LOGI(TAG, "CO2 ABC: %s days=%u ppm=%u (df1=0x%02X df6=0x%02X)",
+                         abc.enabled ? "ON" : "OFF", abc.cycle_days, abc.base_ppm, abc.df1, abc.df6);
+            } else {
+                ESP_LOGW(TAG, "co2_abc 查询失败");
+            }
+        } else if (!strncmp(line, "co2_abc ", 8)) {
+            char *t1 = strtok(line + 8, " ");
+            char *t2 = strtok(NULL, " ");
+            char *t3 = strtok(NULL, " ");
+            daikin_readings_t r;
+            daikin_sensors_get_readings(&r);
+            long days = r.co2_abc_valid ? r.co2_abc_days : 7;
+            long ppm = r.co2_abc_valid ? r.co2_abc_ppm : 400;
+            bool en_ok = (t1 && (!strcmp(t1, "on") || !strcmp(t1, "off")));
+            bool ok = en_ok;
+            if (ok && t2) {
+                char *e2 = NULL;
+                days = strtol(t2, &e2, 10);
+                ok = (t2[0] && e2 && !*e2 && days >= DAIKIN_CO2_ABC_MIN_DAYS && days <= DAIKIN_CO2_ABC_MAX_DAYS);
+            }
+            if (ok && t3) {
+                char *e3 = NULL;
+                ppm = strtol(t3, &e3, 10);
+                ok = (t3[0] && e3 && !*e3 && ppm >= DAIKIN_CO2_ABC_MIN_PPM && ppm <= DAIKIN_CO2_ABC_MAX_PPM);
+            }
+            if (!ok) {
+                ESP_LOGW(TAG, "用法: co2_abc [on|off [days 1..30] [ppm 400..500]]");
+            } else {
+                bool res = daikin_sensors_set_co2_abc(!strcmp(t1, "on"), (uint8_t)days, (uint16_t)ppm);
+                ESP_LOGI(TAG, "co2_abc set %s (%ldd/%ldppm): %s", t1, days, ppm, res ? "OK" : "FAIL");
+            }
         } else if (!strcmp(line, "reset_tvoc")) {
             daikin_sensors_reset_tvoc_baseline();
         } else if (!strcmp(line, "portal")) {
@@ -490,7 +524,7 @@ static void cli_task(void *arg)
         } else if (!strcmp(line, "reboot")) {
             esp_restart();
         } else if (!strcmp(line, "help")) {
-            ESP_LOGI(TAG, "CLI: info | cal [400..1500] | cal_th <T> <RH> | reset_tvoc | portal | mac_next | unbind | factory | reboot");
+            ESP_LOGI(TAG, "CLI: info | cal [400..1500] | cal_th <T> <RH> | co2_abc [on|off [days] [ppm]] | reset_tvoc | portal | mac_next | unbind | factory | reboot");
         }
     }
 }
